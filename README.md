@@ -2,7 +2,7 @@
 
 Copy on one computer and paste on another. ClipCarry syncs **text, images, files and folders** between Windows, macOS and Linux machines on the same network.
 
-It is one Python file with no packages to install, short enough to read before you run it on a work machine. There is no account and no cloud service, and it keeps no clipboard history. You choose what each machine may send and receive.
+It is one Python file with no packages to install, so you can read all of it before running it on a work machine. There is no account and no cloud service, and it keeps no clipboard history. You choose what each machine may send and receive.
 
 It works well beside [Deskflow](https://github.com/deskflow/deskflow) and similar keyboard-and-mouse sharing tools. Turn off their clipboard sharing, or both will sync the same copies.
 
