@@ -39,6 +39,7 @@ class FakeClipboard(clipcarry.ClipboardBackend):
         self._lock = threading.Lock()
         self._seq = 1
         self._png: Optional[bytes] = None
+        self._text: Optional[str] = None
         self._files: Optional[list[Path]] = None
         self.image_write_count = 0
         self.file_write_count = 0
@@ -47,39 +48,52 @@ class FakeClipboard(clipcarry.ClipboardBackend):
         with self._lock:
             self._png = png_bytes
             self._files = None
+            self._text = None
             self._seq += 1
 
     def simulate_user_copy_files(self, paths: list[Path]) -> None:
         with self._lock:
             self._files = list(paths)
             self._png = None
+            self._text = None
             self._seq += 1
 
     def get_sequence_number(self) -> int:
         with self._lock:
             return self._seq
 
-    def has_syncable_content(self) -> bool:
-        with self._lock:
-            return self._files is not None or self._png is not None
+    def simulate_user_copy_text(self, text: str) -> None:
+        self.write_text(text)
 
-    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[clipcarry.ClipboardPayload]:
+    def has_syncable_content(self) -> bool:
+        return self.read_content() is not None
+
+    def read_content(self):
         with self._lock:
-            files = list(self._files) if self._files is not None else None
-            png = self._png
-        if files is not None:
-            if clipcarry._paths_inside_dir(files, inbox_dir):
-                return None
-            zip_bytes = clipcarry.pack_files_to_zip(files, max_bytes=max_bytes)
-            return clipcarry.ClipboardPayload(kind=clipcarry.KIND_FILES, data=zip_bytes) if zip_bytes else None
-        if png is not None:
-            return clipcarry.ClipboardPayload(kind=clipcarry.KIND_IMAGE, data=png)
-        return None
+            if self._files is not None:
+                return clipcarry.KIND_FILES, list(self._files)
+            if self._text is not None:
+                return clipcarry.KIND_TEXT, self._text.encode()
+            if self._png is not None:
+                return clipcarry.KIND_IMAGE, self._png
+            return None
+
+    def write_text(self, text: str) -> bool:
+        with self._lock:
+            self._text, self._png, self._files = text, None, None
+            self._seq += 1
+            return True
+
+    @property
+    def current_text(self) -> Optional[str]:
+        with self._lock:
+            return self._text
 
     def write_png(self, png_bytes: bytes) -> bool:
         with self._lock:
             self._png = png_bytes
             self._files = None
+            self._text = None
             self._seq += 1
             self.image_write_count += 1
             return True
@@ -88,6 +102,7 @@ class FakeClipboard(clipcarry.ClipboardBackend):
         with self._lock:
             self._files = list(paths)
             self._png = None
+            self._text = None
             self._seq += 1
             self.file_write_count += 1
             return True
@@ -310,6 +325,99 @@ class TestClipCarryHubAndSync(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail("Timed out waiting for clipboard sync")
+
+
+class TestTextAndKindFilters(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.hub = clipcarry.HubState(token="t")
+        self.addCleanup(self.hub.close)
+
+    def _start(self, name: str, **options) -> FakeClipboard:
+        clipboard = FakeClipboard()
+        agent = clipcarry.ClipboardSyncAgent(
+            clipboard=clipboard, device_id=name, poll_ms=100,
+            inbox_dir=self.root / name, local_hub=self.hub, **options,
+        )
+        agent.start()
+        self.addCleanup(agent.stop)
+        time.sleep(0.05)
+        return clipboard
+
+    def _wait_until(self, predicate) -> None:
+        deadline = time.monotonic() + 3
+        while not predicate():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.02)
+
+    def test_text_syncs_with_line_endings_made_uniform(self) -> None:
+        home, work = self._start("home"), self._start("work")
+        home.simulate_user_copy_text("caf\u00e9\r\nline 2")
+        self._wait_until(lambda: work.current_text == "caf\u00e9\nline 2")
+
+    def test_copying_the_same_text_again_replaces_an_unsynced_copy_elsewhere(self) -> None:
+        home, work = self._start("home"), self._start("work")
+        home.simulate_user_copy_text("wanted")
+        self._wait_until(lambda: work.current_text == "wanted")
+        work.simulate_user_copy_image(None)  # e.g. a password the backend refuses to read
+        time.sleep(0.3)
+        home.simulate_user_copy_text("wanted")
+        self._wait_until(lambda: work.current_text == "wanted")
+
+    def test_received_text_is_not_sent_back(self) -> None:
+        home, work = self._start("home"), self._start("work")
+        home.simulate_user_copy_text("x")
+        self._wait_until(lambda: work.current_text == "x")
+        work.simulate_user_copy_text("x")
+        time.sleep(0.3)
+        self.assertEqual(self.hub.wait_for_update(0, "", timeout_s=0.1)[0], 1)
+
+    def test_a_machine_that_does_not_send_files_never_opens_them(self) -> None:
+        home, work = self._start("home"), self._start("work", send=("text", "image"))
+        secret = self.root / "work.txt"
+        secret.write_text("internal", encoding="utf-8")
+        with unittest.mock.patch.object(clipcarry, "pack_files_to_zip") as pack:
+            work.simulate_user_copy_files([secret])
+            time.sleep(0.3)
+            pack.assert_not_called()
+        work.simulate_user_copy_text("still syncs")
+        self._wait_until(lambda: home.current_text == "still syncs")
+        self.assertEqual(home.file_write_count, 0)
+
+    def test_a_machine_can_refuse_to_receive_a_kind(self) -> None:
+        home, work = self._start("home"), self._start("work", receive=("text",))
+        home.simulate_user_copy_image(PNG_1X1_RED)
+        time.sleep(0.3)
+        home.simulate_user_copy_text("after")
+        self._wait_until(lambda: work.current_text == "after")
+        self.assertEqual(work.image_write_count, 0)
+
+    def test_init_records_the_kinds_and_rejects_unknown_ones(self) -> None:
+        cfg = self.root / "config.json"
+        args = ["--config", str(cfg), "--init-client", "--hub-url", "http://h:1", "--token", "t"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            clipcarry.main([*args, "--send", "text,image"])
+        saved = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved["send"], ["text", "image"])
+        self.assertEqual(saved["receive"], ["text", "image", "files"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            clipcarry.main([*args, "--send", "txt"])
+
+    def test_text_wins_over_a_rendered_image_but_not_when_it_is_the_image_url(self) -> None:
+        def choose(text: str):
+            return clipcarry.choose_text_or_image(text, lambda: PNG_1X1_RED)
+
+        self.assertEqual(choose("a\tb"), ("text", b"a\tb"))
+        self.assertEqual(choose("https://x.test/cat.png"), ("image", PNG_1X1_RED))
+        self.assertEqual(clipcarry.choose_text_or_image("https://x.test/", lambda: None)[0], "text")
+
+    def test_linux_password_manager_copies_are_not_read(self) -> None:
+        backend = clipcarry.LinuxClipboard.__new__(clipcarry.LinuxClipboard)
+        backend._formats = lambda: ["UTF8_STRING", "x-kde-passwordManagerHint"]
+        backend._get = lambda mime: b"hunter2"
+        self.assertIsNone(backend.read_content())
 
 
 class TestHostileOrRestartedHub(unittest.TestCase):
@@ -538,6 +646,33 @@ class TestRealClipboard(unittest.TestCase):
                 payload = self.backend.read_payload(self.root / "inbox", 1024)
                 with zipfile.ZipFile(io.BytesIO(payload.data)) as zf:
                     self.assertEqual({n: zf.read(n) for n in zf.namelist()}, {source.name: b"hello"})
+
+    def test_text_round_trip(self) -> None:
+        for text in ("caf\u00e9 \U0001f600\nline 2\n", " ", "https://x.test/"):
+            before = self.backend.get_sequence_number()
+            self.assertTrue(self.backend.write_text(text))
+            self._wait_for_change(before)
+            payload = self.backend.read_payload(self.root / "inbox", 1024)
+            self.assertEqual(payload, clipcarry.ClipboardPayload(clipcarry.KIND_TEXT, text.encode()))
+
+    @unittest.skipIf(platform.system() == "Linux", "covered without a clipboard above")
+    def test_copies_marked_private_are_not_read(self) -> None:
+        if platform.system() == "Windows":
+            command = ["powershell.exe", "-NoProfile", "-STA", "-Command", (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "$d = New-Object System.Windows.Forms.DataObject; $d.SetText('hunter2');"
+                "$zero = New-Object System.IO.MemoryStream(,[byte[]](0,0,0,0));"
+                "$d.SetData('CanIncludeInClipboardHistory', $false, $zero);"
+                "[System.Windows.Forms.Clipboard]::SetDataObject($d, $true)"
+            )]
+        else:
+            command = ["osascript", "-l", "JavaScript", "-e", (
+                "ObjC.import('AppKit'); var pb = $.NSPasteboard.generalPasteboard; pb.clearContents;"
+                "pb.setStringForType($('hunter2'), $.NSPasteboardTypeString);"
+                "pb.setStringForType($(''), $('org.nspasteboard.ConcealedType'));"
+            )]
+        subprocess.run(command, check=True, capture_output=True, timeout=30)
+        self.assertIsNone(self.backend.read_payload(self.root / "inbox", 1024))
 
     def test_files_received_into_the_inbox_are_not_sent_back(self) -> None:
         received = self.root / "a.txt"
