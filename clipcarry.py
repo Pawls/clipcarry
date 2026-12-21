@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -161,6 +162,10 @@ def pack_files_to_zip(paths: list[Path], max_bytes: int = DEFAULT_MAX_BYTES) -> 
     total_bytes = 0
     used_top_names: set[str] = set()
 
+    def add(arcname: str, source: Optional[Path]) -> None:
+        # macOS hands out accents as separate characters, which look wrong or fail to match elsewhere.
+        entries.append((unicodedata.normalize("NFC", arcname), source))
+
     for raw_path in existing:
         top_name = _unique_top_name(raw_path.name, used_top_names)
         if raw_path.is_file():
@@ -174,7 +179,7 @@ def pack_files_to_zip(paths: list[Path], max_bytes: int = DEFAULT_MAX_BYTES) -> 
                     "Skipping copied files: size exceeds max_bytes (%d bytes)", max_bytes
                 )
                 return None
-            entries.append((top_name, raw_path))
+            add(top_name, raw_path)
         elif raw_path.is_dir():
             added_any = False
             for root, dirs, files in os.walk(raw_path, followlinks=False):
@@ -188,7 +193,7 @@ def pack_files_to_zip(paths: list[Path], max_bytes: int = DEFAULT_MAX_BYTES) -> 
                     else top_name
                 )
                 if not dirs and not files:
-                    entries.append((f"{rel_prefix}/", None))
+                    add(f"{rel_prefix}/", None)
                     added_any = True
                 for fname in files:
                     fpath = root_path / fname
@@ -206,10 +211,10 @@ def pack_files_to_zip(paths: list[Path], max_bytes: int = DEFAULT_MAX_BYTES) -> 
                             max_bytes,
                         )
                         return None
-                    entries.append((f"{rel_prefix}/{fname}", fpath))
+                    add(f"{rel_prefix}/{fname}", fpath)
                     added_any = True
             if not added_any:
-                entries.append((f"{top_name}/", None))
+                add(f"{top_name}/", None)
 
     if not entries:
         return None

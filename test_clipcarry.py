@@ -166,6 +166,13 @@ class TestFilePackingAndExtraction(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clipcarry.extract_zip_to_inbox(buf2.getvalue(), root / "inbox", "bomb", max_bytes=4096)
 
+    def test_mac_style_accents_are_composed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            decomposed = Path(tmp) / "caf\u0065\u0301.txt"
+            decomposed.write_text("x", encoding="utf-8")
+            with zipfile.ZipFile(io.BytesIO(clipcarry.pack_files_to_zip([decomposed]))) as zf:
+                self.assertEqual(zf.namelist(), ["caf\u00e9.txt"])
+
     def test_inbox_pruning_keeps_latest_batches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
