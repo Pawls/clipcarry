@@ -43,6 +43,10 @@ class FakeClipboard(clipcarry.ClipboardBackend):
         self._files: Optional[list[Path]] = None
         self.image_write_count = 0
         self.file_write_count = 0
+        self.locked = False
+
+    def is_locked(self) -> bool:
+        return self.locked
 
     def simulate_user_copy_image(self, png_bytes: Optional[bytes]) -> None:
         with self._lock:
@@ -425,6 +429,115 @@ class TestTextAndKindFilters(unittest.TestCase):
         backend._formats = lambda: ["UTF8_STRING", "x-kde-passwordManagerHint"]
         backend._get = lambda mime: b"hunter2"
         self.assertIsNone(backend.read_content())
+
+
+class TestLockedMachines(unittest.TestCase):
+    """A locked machine asks the hub for nothing, and never gets what it missed."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.hub = clipcarry.HubState(token="t")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), clipcarry.make_hub_handler(self.hub))
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.hub.close)
+
+    def _start(self, clipboard: FakeClipboard, **options) -> None:
+        options = options or {"hub_url": self.url, "token": "t"}
+        agent = clipcarry.ClipboardSyncAgent(
+            clipboard=clipboard, device_id="work", poll_ms=100, inbox_dir=self.root, **options
+        )
+        agent.start()
+        self.addCleanup(agent.stop)
+        time.sleep(0.2)
+
+    def _copy_at_home(self, text: str) -> None:
+        self.hub.publish(clipcarry.ClipboardPayload(clipcarry.KIND_TEXT, text.encode()), "home")
+
+    def _wait_until(self, predicate) -> None:
+        deadline = time.monotonic() + 3
+        while not predicate():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.02)
+
+    def _wait(self, query: str):
+        request = urllib.request.Request(
+            f"{self.url}/wait?{query}", headers={"Authorization": "Bearer t"}
+        )
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            return resp.status, resp.headers, resp.read()
+
+    def test_hub_can_announce_a_copy_without_sending_it(self) -> None:
+        self._copy_at_home("secret")
+        status, headers, body = self._wait("since=0&peek=1")
+        self.assertEqual((status, body, headers["X-Clip-Seq"]), (204, b"", "1"))
+        self.assertGreaterEqual(float(headers["X-Clip-Age"]), 0)
+
+    def test_copy_announced_to_a_poll_already_waiting_is_not_downloaded(self) -> None:
+        work = FakeClipboard()
+        bodies: list[str] = []
+        original = self.hub.wait_for_update
+
+        def record(*args, **kwargs):
+            bodies.append("request")
+            return original(*args, **kwargs)
+
+        with unittest.mock.patch.object(self.hub, "wait_for_update", record):
+            self._start(work)
+            work.locked = True
+            self._copy_at_home("secret")
+            time.sleep(0.5)
+        self.assertEqual(bodies, ["request"])
+        self.assertIsNone(work.current_text)
+
+    def test_unlocking_does_not_deliver_what_was_copied_while_locked(self) -> None:
+        for name, options in (("client", {}), ("hub host", {"local_hub": self.hub})):
+            with self.subTest(name):
+                work = FakeClipboard()
+                work.locked = True
+                self._start(work, **options)
+                self._copy_at_home(f"missed by {name}")
+                time.sleep(0.3)
+                work.locked = False
+                time.sleep(0.5)
+                self.assertIsNone(work.current_text)
+                self._copy_at_home(f"new for {name}")
+                self._wait_until(lambda: work.current_text == f"new for {name}")
+
+    def test_starting_does_not_deliver_an_earlier_copy(self) -> None:
+        self._copy_at_home("from last night")
+        time.sleep(0.1)
+        work = FakeClipboard()
+        self._start(work)
+        time.sleep(0.3)
+        self.assertIsNone(work.current_text)
+
+    def test_waking_from_sleep_does_not_deliver_an_earlier_copy(self) -> None:
+        work = FakeClipboard()
+        agent = clipcarry.ClipboardSyncAgent(
+            clipboard=work, device_id="work", inbox_dir=self.root, local_hub=self.hub
+        )
+        self._copy_at_home("copied during sleep")
+        clock = iter([1000.0, 4600.0])
+        with unittest.mock.patch("time.time", lambda: next(clock, 4600.0)):
+            with unittest.mock.patch.object(agent._stop, "wait", lambda seconds: None):
+                with unittest.mock.patch.object(agent._stop, "is_set", side_effect=[False, True]):
+                    agent._local_watch_loop()
+            self.assertFalse(agent._may_take(age_s=60))
+            self.assertTrue(agent._may_take(age_s=0))
+
+    def test_this_machine_reports_whether_it_is_locked(self) -> None:
+        backend = clipcarry.create_clipboard_backend
+        if not os.environ.get("CLIPCARRY_TEST_REAL_CLIPBOARD") and platform.system() == "Linux":
+            self.skipTest("needs a desktop session")
+        clipboard = backend()
+        self.addCleanup(clipboard.stop)
+        self.assertIs(clipboard.is_locked(), False)
 
 
 class TestHostileOrRestartedHub(unittest.TestCase):
