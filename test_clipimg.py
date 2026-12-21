@@ -503,11 +503,10 @@ class TestFileUris(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    platform.system() == "Linux" and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
-    "needs a Linux desktop session",
+    os.environ.get("CLIPIMG_TEST_REAL_CLIPBOARD"), "overwrites the clipboard; opt in with an env var"
 )
-class TestLinuxBackend(unittest.TestCase):
-    """Round trips through the real clipboard. Replaces whatever is on it."""
+class TestRealClipboard(unittest.TestCase):
+    """Round trips through this machine's own clipboard."""
 
     def setUp(self) -> None:
         self.backend = clipimg.create_clipboard_backend()
