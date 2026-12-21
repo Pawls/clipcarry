@@ -1,0 +1,1392 @@
+#!/usr/bin/env python3
+"""
+clipimg.py - Zero-dependency LAN clipboard image & file sync for Windows and macOS.
+
+Designed to run alongside Deskflow: ignores plain text so Deskflow keeps handling
+mouse, keyboard, and text, while syncing clipboard images (lossless PNG) and
+copied files/folders (ZIP bundle extracted into a local inbox and placed on the
+OS file-drop clipboard) across all connected machines via a hub-and-spoke LAN model.
+
+Usage:
+  # Initialize and run hub on the Deskflow host machine:
+  python clipimg.py --init-hub
+  python clipimg.py
+
+  # Initialize and run client on another machine:
+  python clipimg.py --init-client --hub-url http://<host-ip>:8765 --token <token>
+  python clipimg.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import platform
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06")
+
+KIND_IMAGE = "image"
+KIND_FILES = "files"
+
+CONTENT_TYPE_BY_KIND = {
+    KIND_IMAGE: "image/png",
+    KIND_FILES: "application/zip",
+}
+KIND_BY_CONTENT_TYPE = {v: k for k, v in CONTENT_TYPE_BY_KIND.items()}
+
+DEFAULT_PORT = 8765
+DEFAULT_MAX_BYTES = 50 * 1024 * 1024  # 50 MB cap for images and file bundles
+DEFAULT_POLL_MS = 400
+DEFAULT_INBOX_KEEP = 5
+LONG_POLL_TIMEOUT_S = 25
+
+IS_WINDOWS = platform.system() == "Windows"
+IS_MACOS = platform.system() == "Darwin"
+
+LOG = logging.getLogger("clipimg")
+
+
+@dataclass(frozen=True)
+class ClipboardPayload:
+    kind: str  # KIND_IMAGE or KIND_FILES
+    data: bytes
+
+
+def default_config_path() -> Path:
+    return Path.home() / ".clipimg" / "config.json"
+
+
+def default_inbox_dir() -> Path:
+    return Path.home() / ".clipimg" / "inbox"
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def is_valid_png(data: bytes) -> bool:
+    return len(data) >= len(PNG_MAGIC) and data[: len(PNG_MAGIC)] == PNG_MAGIC
+
+
+def is_valid_zip(data: bytes) -> bool:
+    return len(data) >= 4 and data[:4] in ZIP_MAGICS
+
+
+def is_valid_payload(kind: str, data: bytes) -> bool:
+    if kind == KIND_IMAGE:
+        return is_valid_png(data)
+    if kind == KIND_FILES:
+        return is_valid_zip(data)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# File Bundle Packing & Safe Extraction
+# ---------------------------------------------------------------------------
+
+def _unique_top_name(name: str, used: set[str]) -> str:
+    if name not in used:
+        used.add(name)
+        return name
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    idx = 2
+    while True:
+        candidate = f"{stem} ({idx}){suffix}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        idx += 1
+
+
+def pack_files_to_zip(paths: list[Path], max_bytes: int = DEFAULT_MAX_BYTES) -> Optional[bytes]:
+    """
+    Pack one or more local files/folders into a deterministic ZIP archive.
+    Returns None if no valid files exist or if total uncompressed size exceeds max_bytes.
+    """
+    existing = [p for p in paths if p.exists()]
+    if not existing:
+        return None
+
+    entries: list[tuple[str, Optional[Path]]] = []
+    total_bytes = 0
+    used_top_names: set[str] = set()
+
+    for raw_path in existing:
+        top_name = _unique_top_name(raw_path.name, used_top_names)
+        if raw_path.is_file():
+            try:
+                size = raw_path.stat().st_size
+            except OSError:
+                continue
+            total_bytes += size
+            if total_bytes > max_bytes:
+                LOG.warning(
+                    "Skipping copied files: size exceeds max_bytes (%d bytes)", max_bytes
+                )
+                return None
+            entries.append((top_name, raw_path))
+        elif raw_path.is_dir():
+            added_any = False
+            for root, dirs, files in os.walk(raw_path, followlinks=False):
+                dirs.sort()
+                files.sort()
+                root_path = Path(root)
+                rel_root = root_path.relative_to(raw_path)
+                rel_prefix = (
+                    f"{top_name}/{rel_root.as_posix()}"
+                    if str(rel_root) != "."
+                    else top_name
+                )
+                if not dirs and not files:
+                    entries.append((f"{rel_prefix}/", None))
+                    added_any = True
+                for fname in files:
+                    fpath = root_path / fname
+                    if fpath.is_symlink():
+                        continue
+                    try:
+                        size = fpath.stat().st_size
+                    except OSError:
+                        continue
+                    total_bytes += size
+                    if total_bytes > max_bytes:
+                        LOG.warning(
+                            "Skipping copied folder %s: size exceeds max_bytes (%d bytes)",
+                            raw_path.name,
+                            max_bytes,
+                        )
+                        return None
+                    entries.append((f"{rel_prefix}/{fname}", fpath))
+                    added_any = True
+            if not added_any:
+                entries.append((f"{top_name}/", None))
+
+    if not entries:
+        return None
+
+    entries.sort(key=lambda item: item[0])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, src_path in entries:
+            zi = zipfile.ZipInfo(filename=arcname, date_time=(2020, 1, 1, 0, 0, 0))
+            if src_path is None:
+                zf.writestr(zi, b"")
+            else:
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zf.writestr(zi, src_path.read_bytes())
+
+    zip_bytes = buf.getvalue()
+    if len(zip_bytes) > max_bytes:
+        LOG.warning("Skipping copied files: compressed archive exceeds max_bytes")
+        return None
+    return zip_bytes
+
+
+def extract_zip_to_inbox(
+    zip_bytes: bytes,
+    inbox_dir: Path,
+    batch_label: str,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    keep_batches: int = DEFAULT_INBOX_KEEP,
+) -> list[Path]:
+    """
+    Safely extract a ZIP bundle into inbox_dir/<batch_label>/ with zip-slip
+    and zip-bomb protection. Returns the list of top-level extracted paths.
+    """
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    batch_dir = (inbox_dir / batch_label).resolve()
+    if batch_dir.exists():
+        shutil.rmtree(batch_dir, ignore_errors=True)
+    batch_dir.mkdir(parents=True, exist_ok=True)
+
+    top_names: list[str] = []
+    seen_top: set[str] = set()
+    extracted_bytes = 0
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+        for info in zf.infolist():
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.startswith("/") or ":" in raw_name:
+                raise ValueError(f"Unsafe archive path: {info.filename!r}")
+            parts = [p for p in raw_name.split("/") if p]
+            if not parts or any(p in (".", "..") for p in parts):
+                raise ValueError(f"Unsafe archive path traversal: {info.filename!r}")
+
+            dest = (batch_dir / Path(*parts)).resolve()
+            if not dest.is_relative_to(batch_dir):
+                raise ValueError(f"Archive path escapes inbox: {info.filename!r}")
+
+            top = parts[0]
+            if top not in seen_top:
+                seen_top.add(top)
+                top_names.append(top)
+
+            if raw_name.endswith("/") or info.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, dest.open("wb") as dst:
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    extracted_bytes += len(chunk)
+                    if extracted_bytes > max_bytes:
+                        raise ValueError("Archive exceeds max_bytes while extracting")
+                    dst.write(chunk)
+
+    prune_inbox(inbox_dir, keep_batches=keep_batches, protect=batch_dir)
+    return [batch_dir / name for name in top_names]
+
+
+def prune_inbox(inbox_dir: Path, keep_batches: int = DEFAULT_INBOX_KEEP, protect: Optional[Path] = None) -> None:
+    if not inbox_dir.exists():
+        return
+    dirs = [d for d in inbox_dir.iterdir() if d.is_dir()]
+    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    for old_dir in dirs[keep_batches:]:
+        if protect is not None and old_dir.resolve() == protect.resolve():
+            continue
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _paths_inside_dir(paths: list[Path], parent: Path) -> bool:
+    try:
+        parent_res = parent.resolve()
+        return bool(paths) and all(p.resolve().is_relative_to(parent_res) for p in paths)
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# OS Clipboard Backends
+# ---------------------------------------------------------------------------
+
+class ClipboardBackend:
+    """Platform-specific clipboard image and file reader/writer."""
+
+    def get_sequence_number(self) -> int:
+        raise NotImplementedError
+
+    def has_syncable_content(self) -> bool:
+        raise NotImplementedError
+
+    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
+        raise NotImplementedError
+
+    def write_png(self, png_bytes: bytes) -> bool:
+        raise NotImplementedError
+
+    def write_files(self, paths: list[Path]) -> bool:
+        raise NotImplementedError
+
+    def stop(self) -> None:
+        pass
+
+
+class WindowsClipboard(ClipboardBackend):
+    """
+    Uses Win32 user32 via ctypes for 0%-CPU change detection and format checks.
+    Only invokes PowerShell (.NET System.Windows.Forms.Clipboard) when an image
+    or file drop list is actually copied or received.
+    """
+
+    CF_BITMAP = 2
+    CF_DIB = 8
+    CF_HDROP = 15
+    CF_DIBV5 = 17
+    CREATE_NO_WINDOW = 0x08000000
+
+    _READ_FILES_PS = r"""
+param([string]$OutPath)
+Add-Type -AssemblyName System.Windows.Forms
+if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+    $list = [System.Windows.Forms.Clipboard]::GetFileDropList()
+    if ($null -ne $list -and $list.Count -gt 0) {
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $list) { $lines.Add([string]$item) }
+        [System.IO.File]::WriteAllLines($OutPath, $lines, [System.Text.Encoding]::UTF8)
+        exit 0
+    }
+}
+exit 2
+"""
+
+    _WRITE_FILES_PS = r"""
+param([string]$InPath)
+Add-Type -AssemblyName System.Windows.Forms
+$lines = [System.IO.File]::ReadAllLines($InPath, [System.Text.Encoding]::UTF8)
+$sc = New-Object System.Collections.Specialized.StringCollection
+foreach ($line in $lines) {
+    if (-not [string]::IsNullOrWhiteSpace($line)) {
+        [void]$sc.Add($line)
+    }
+}
+if ($sc.Count -eq 0) { exit 2 }
+[System.Windows.Forms.Clipboard]::SetFileDropList($sc)
+"""
+
+    _READ_IMAGE_PS = r"""
+param([string]$OutPath)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$data = [System.Windows.Forms.Clipboard]::GetDataObject()
+if ($null -eq $data) { exit 2 }
+if ($data.GetDataPresent('PNG')) {
+    $ms = $data.GetData('PNG')
+    if ($ms -is [System.IO.MemoryStream]) {
+        [System.IO.File]::WriteAllBytes($OutPath, $ms.ToArray())
+        $ms.Dispose()
+        exit 0
+    }
+}
+if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+    $img = [System.Windows.Forms.Clipboard]::GetImage()
+    if ($null -ne $img) {
+        try {
+            $img.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Png)
+            exit 0
+        } finally {
+            $img.Dispose()
+        }
+    }
+}
+exit 2
+"""
+
+    _WRITE_IMAGE_PS = r"""
+param([string]$InPath)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$bytes = [System.IO.File]::ReadAllBytes($InPath)
+$pngStream = New-Object System.IO.MemoryStream(,$bytes)
+$bmpStream = New-Object System.IO.MemoryStream(,$bytes)
+$bmp = $null
+try {
+    $bmp = New-Object System.Drawing.Bitmap($bmpStream)
+    $dataObj = New-Object System.Windows.Forms.DataObject
+    $dataObj.SetData('PNG', $false, $pngStream)
+    $dataObj.SetData([System.Windows.Forms.DataFormats]::Bitmap, $true, $bmp)
+    [System.Windows.Forms.Clipboard]::SetDataObject($dataObj, $true, 5, 100)
+} finally {
+    if ($null -ne $bmp) { $bmp.Dispose() }
+    $bmpStream.Dispose()
+    $pngStream.Dispose()
+}
+"""
+
+    def __init__(self) -> None:
+        self._user32 = ctypes.windll.user32
+        self._user32.GetClipboardSequenceNumber.restype = ctypes.c_uint32
+        self._user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+        self._user32.IsClipboardFormatAvailable.restype = ctypes.c_int
+        self._user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+        self._user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+        self._cf_png = self._user32.RegisterClipboardFormatW("PNG")
+
+    def get_sequence_number(self) -> int:
+        return int(self._user32.GetClipboardSequenceNumber())
+
+    def has_files(self) -> bool:
+        return bool(self._user32.IsClipboardFormatAvailable(self.CF_HDROP))
+
+    def has_image(self) -> bool:
+        for fmt in (self._cf_png, self.CF_DIBV5, self.CF_DIB, self.CF_BITMAP):
+            if fmt and self._user32.IsClipboardFormatAvailable(fmt):
+                return True
+        return False
+
+    def has_syncable_content(self) -> bool:
+        return self.has_files() or self.has_image()
+
+    def _run_ps(self, script_body: str, arg_path: str) -> subprocess.CompletedProcess:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".ps1", delete=False, encoding="utf-8"
+        ) as script_file:
+            script_file.write(script_body)
+            script_path = script_file.name
+        try:
+            return subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-STA",
+                    "-File",
+                    script_path,
+                    arg_path,
+                ],
+                capture_output=True,
+                timeout=15,
+                creationflags=self.CREATE_NO_WINDOW,
+            )
+        finally:
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
+
+    def _read_file_paths(self) -> Optional[list[Path]]:
+        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipimg_rf_")
+        os.close(fd)
+        try:
+            res = self._run_ps(self._READ_FILES_PS, tmp_path)
+            if res.returncode != 0:
+                return None
+            raw = Path(tmp_path).read_text(encoding="utf-8-sig")
+            paths = [Path(line.strip()) for line in raw.splitlines() if line.strip()]
+            return paths or None
+        except Exception as exc:
+            LOG.warning("Windows clipboard file read failed: %s", exc)
+            return None
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def _read_png(self) -> Optional[bytes]:
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipimg_ri_")
+        os.close(fd)
+        try:
+            res = self._run_ps(self._READ_IMAGE_PS, tmp_path)
+            if res.returncode != 0:
+                return None
+            data = Path(tmp_path).read_bytes()
+            return data if is_valid_png(data) else None
+        except Exception as exc:
+            LOG.warning("Windows clipboard image read failed: %s", exc)
+            return None
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
+        # Check files first so copying an image file in Explorer syncs as a named file
+        if self.has_files():
+            paths = self._read_file_paths()
+            if paths:
+                if _paths_inside_dir(paths, inbox_dir):
+                    return None
+                zip_bytes = pack_files_to_zip(paths, max_bytes=max_bytes)
+                if zip_bytes is not None:
+                    return ClipboardPayload(kind=KIND_FILES, data=zip_bytes)
+            return None
+        if self.has_image():
+            png = self._read_png()
+            if png is not None:
+                return ClipboardPayload(kind=KIND_IMAGE, data=png)
+        return None
+
+    def write_png(self, png_bytes: bytes) -> bool:
+        if not is_valid_png(png_bytes):
+            return False
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipimg_wi_")
+        os.close(fd)
+        try:
+            Path(tmp_path).write_bytes(png_bytes)
+            res = self._run_ps(self._WRITE_IMAGE_PS, tmp_path)
+            if res.returncode != 0:
+                LOG.warning(
+                    "Windows clipboard image write failed (rc=%d): %s",
+                    res.returncode,
+                    res.stderr.decode("utf-8", errors="replace").strip(),
+                )
+                return False
+            return True
+        except Exception as exc:
+            LOG.warning("Windows clipboard image write error: %s", exc)
+            return False
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def write_files(self, paths: list[Path]) -> bool:
+        if not paths:
+            return False
+        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipimg_wf_")
+        os.close(fd)
+        try:
+            Path(tmp_path).write_text(
+                "\n".join(str(p.resolve()) for p in paths) + "\n", encoding="utf-8"
+            )
+            res = self._run_ps(self._WRITE_FILES_PS, tmp_path)
+            if res.returncode != 0:
+                LOG.warning(
+                    "Windows clipboard file write failed (rc=%d): %s",
+                    res.returncode,
+                    res.stderr.decode("utf-8", errors="replace").strip(),
+                )
+                return False
+            return True
+        except Exception as exc:
+            LOG.warning("Windows clipboard file write error: %s", exc)
+            return False
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+class MacOSClipboard(ClipboardBackend):
+    """
+    Uses built-in macOS osascript (JXA + AppKit.NSPasteboard).
+    Maintains a lightweight persistent watcher for changeCount so idle CPU
+    stays near 0%, falling back to one-shot polling if the watcher exits.
+    """
+
+    _WATCH_JXA = r"""
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+var pb = $.NSPasteboard.generalPasteboard;
+var out = $.NSFileHandle.fileHandleWithStandardOutput;
+var last = -1;
+while (true) {
+    var c = pb.changeCount;
+    if (c !== last) {
+        last = c;
+        var s = $(String(c) + "\n").dataUsingEncoding($.NSUTF8StringEncoding);
+        out.writeData(s);
+    }
+    $.NSThread.sleepForTimeInterval(0.4);
+}
+"""
+
+    _GET_SEQ_JXA = r"""
+ObjC.import('AppKit');
+String($.NSPasteboard.generalPasteboard.changeCount);
+"""
+
+    _READ_JXA = r"""
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+function run(argv) {
+    var outPath = argv[0];
+    var pb = $.NSPasteboard.generalPasteboard;
+
+    // 1) Check file URLs first so copying a file in Finder preserves its filename
+    var items = pb.pasteboardItems;
+    if (!items.isNil() && items.count > 0) {
+        var filePaths = [];
+        for (var i = 0; i < items.count; i++) {
+            var item = items.objectAtIndex(i);
+            var urlStr = item.stringForType($.NSPasteboardTypeFileURL);
+            if (!urlStr.isNil()) {
+                var nsUrl = $.NSURL.URLWithString(urlStr);
+                if (!nsUrl.isNil()) {
+                    var resolved = nsUrl.filePathURL;
+                    var pathObj = (!resolved.isNil()) ? resolved.path : nsUrl.path;
+                    if (!pathObj.isNil()) {
+                        filePaths.push(ObjC.unwrap(pathObj));
+                    }
+                }
+            }
+        }
+        if (filePaths.length > 0) {
+            var content = $(filePaths.join("\n") + "\n").dataUsingEncoding($.NSUTF8StringEncoding);
+            content.writeToFileAtomically(outPath, true);
+            return "files";
+        }
+    }
+
+    // 2) Otherwise check image formats (PNG first, then TIFF -> PNG)
+    var pngData = pb.dataForType($.NSPasteboardTypePNG);
+    if (!pngData.isNil()) {
+        pngData.writeToFileAtomically(outPath, true);
+        return "image";
+    }
+    var tiffData = pb.dataForType($.NSPasteboardTypeTIFF);
+    if (!tiffData.isNil()) {
+        var rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+        if (!rep.isNil()) {
+            var converted = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+            if (!converted.isNil()) {
+                converted.writeToFileAtomically(outPath, true);
+                return "image";
+            }
+        }
+    }
+    return "none";
+}
+"""
+
+    _WRITE_IMAGE_JXA = r"""
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+function run(argv) {
+    var inPath = argv[0];
+    var data = $.NSData.dataWithContentsOfFile(inPath);
+    if (data.isNil()) {
+        return "err";
+    }
+    var pb = $.NSPasteboard.generalPasteboard;
+    pb.clearContents;
+    pb.setDataForType(data, $.NSPasteboardTypePNG);
+    return "ok";
+}
+"""
+
+    _WRITE_FILES_JXA = r"""
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+function run(argv) {
+    var inPath = argv[0];
+    var str = $.NSString.stringWithContentsOfFileEncodingError(inPath, $.NSUTF8StringEncoding, null);
+    if (str.isNil()) {
+        return "err";
+    }
+    var lines = ObjC.unwrap(str).split(/\r?\n/);
+    var urls = $.NSMutableArray.alloc.init;
+    for (var i = 0; i < lines.length; i++) {
+        var p = lines[i].trim();
+        if (p.length > 0) {
+            urls.addObject($.NSURL.fileURLWithPath(p));
+        }
+    }
+    if (urls.count === 0) {
+        return "err";
+    }
+    var pb = $.NSPasteboard.generalPasteboard;
+    pb.clearContents;
+    var ok = pb.writeObjects(urls);
+    return ok ? "ok" : "err";
+}
+"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = -1
+        self._stop_event = threading.Event()
+        self._watcher_proc: Optional[subprocess.Popen] = None
+        self._watcher_thread = threading.Thread(
+            target=self._watch_loop, name="macos-pb-watch", daemon=True
+        )
+        self._watcher_thread.start()
+
+    def _watch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                proc = subprocess.Popen(
+                    ["osascript", "-l", "JavaScript", "-e", self._WATCH_JXA],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                self._watcher_proc = proc
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self._stop_event.is_set():
+                        break
+                    line = line.strip()
+                    if line.lstrip("-").isdigit():
+                        with self._lock:
+                            self._seq = int(line)
+                proc.wait(timeout=2)
+            except Exception as exc:
+                LOG.debug("macOS pasteboard watcher exited: %s", exc)
+            if not self._stop_event.is_set():
+                time.sleep(1.0)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        proc = self._watcher_proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
+    def _refresh_seq_sync(self) -> int:
+        try:
+            res = subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", self._GET_SEQ_JXA],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                val = int(res.stdout.strip())
+                with self._lock:
+                    self._seq = val
+                return val
+        except Exception as exc:
+            LOG.debug("macOS changeCount refresh failed: %s", exc)
+        return -1
+
+    def get_sequence_number(self) -> int:
+        with self._lock:
+            if self._seq >= 0:
+                return self._seq
+        return self._refresh_seq_sync()
+
+    def has_syncable_content(self) -> bool:
+        return True  # Checked atomically inside read_payload to avoid double osascript spawn
+
+    def _run_jxa_file(self, script_body: str, arg_path: str) -> subprocess.CompletedProcess:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".js", delete=False, encoding="utf-8"
+        ) as script_file:
+            script_file.write(script_body)
+            script_path = script_file.name
+        try:
+            return subprocess.run(
+                ["osascript", "-l", "JavaScript", script_path, arg_path],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        finally:
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
+
+    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
+        fd, tmp_path = tempfile.mkstemp(suffix=".tmp", prefix="clipimg_r_")
+        os.close(fd)
+        try:
+            res = self._run_jxa_file(self._READ_JXA, tmp_path)
+            if res.returncode != 0:
+                return None
+            kind = res.stdout.strip()
+            if kind == KIND_FILES:
+                raw = Path(tmp_path).read_text(encoding="utf-8")
+                paths = [Path(line.strip()) for line in raw.splitlines() if line.strip()]
+                if not paths or _paths_inside_dir(paths, inbox_dir):
+                    return None
+                zip_bytes = pack_files_to_zip(paths, max_bytes=max_bytes)
+                return ClipboardPayload(kind=KIND_FILES, data=zip_bytes) if zip_bytes else None
+            if kind == KIND_IMAGE:
+                data = Path(tmp_path).read_bytes()
+                return ClipboardPayload(kind=KIND_IMAGE, data=data) if is_valid_png(data) else None
+            return None
+        except Exception as exc:
+            LOG.warning("macOS clipboard read failed: %s", exc)
+            return None
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def write_png(self, png_bytes: bytes) -> bool:
+        if not is_valid_png(png_bytes):
+            return False
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipimg_wi_")
+        os.close(fd)
+        try:
+            Path(tmp_path).write_bytes(png_bytes)
+            res = self._run_jxa_file(self._WRITE_IMAGE_JXA, tmp_path)
+            if res.returncode != 0 or res.stdout.strip() != "ok":
+                LOG.warning("macOS clipboard image write failed: %s", res.stderr.strip())
+                return False
+            self._refresh_seq_sync()
+            return True
+        except Exception as exc:
+            LOG.warning("macOS clipboard image write error: %s", exc)
+            return False
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def write_files(self, paths: list[Path]) -> bool:
+        if not paths:
+            return False
+        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipimg_wf_")
+        os.close(fd)
+        try:
+            Path(tmp_path).write_text(
+                "\n".join(str(p.resolve()) for p in paths) + "\n", encoding="utf-8"
+            )
+            res = self._run_jxa_file(self._WRITE_FILES_JXA, tmp_path)
+            if res.returncode != 0 or res.stdout.strip() != "ok":
+                LOG.warning("macOS clipboard file write failed: %s", res.stderr.strip())
+                return False
+            self._refresh_seq_sync()
+            return True
+        except Exception as exc:
+            LOG.warning("macOS clipboard file write error: %s", exc)
+            return False
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def create_clipboard_backend() -> ClipboardBackend:
+    if IS_WINDOWS:
+        return WindowsClipboard()
+    if IS_MACOS:
+        return MacOSClipboard()
+    raise RuntimeError(f"Unsupported OS: {platform.system()}")
+
+
+# ---------------------------------------------------------------------------
+# Hub State & HTTP Server
+# ---------------------------------------------------------------------------
+
+class HubState:
+    """Thread-safe in-memory store for the latest synced clipboard payload (image or files)."""
+
+    def __init__(self, token: str, max_bytes: int = DEFAULT_MAX_BYTES) -> None:
+        self.token = token
+        self.max_bytes = max_bytes
+        self._cond = threading.Condition()
+        self._seq = 0
+        self._hash = ""
+        self._payload: Optional[ClipboardPayload] = None
+        self._sender = ""
+        self._closed = False
+
+    def verify_token(self, provided: str) -> bool:
+        return bool(provided) and hmac.compare_digest(provided, self.token)
+
+    def publish(self, payload: ClipboardPayload, sender: str) -> tuple[bool, int, str]:
+        """Store a new payload. Returns (changed, seq, sha256)."""
+        if len(payload.data) > self.max_bytes:
+            raise ValueError(f"Payload exceeds max_bytes ({self.max_bytes})")
+        if not is_valid_payload(payload.kind, payload.data):
+            raise ValueError(f"Invalid payload for kind={payload.kind!r}")
+        digest = sha256_hex(payload.data)
+        with self._cond:
+            if digest == self._hash:
+                return False, self._seq, self._hash
+            self._seq += 1
+            self._hash = digest
+            self._payload = payload
+            self._sender = sender
+            self._cond.notify_all()
+            LOG.info(
+                "Hub stored %s seq=%d from=%s size=%d bytes hash=%s",
+                payload.kind,
+                self._seq,
+                sender,
+                len(payload.data),
+                digest[:12],
+            )
+            return True, self._seq, self._hash
+
+    def wait_for_update(
+        self, since_seq: int, requester: str, timeout_s: float = LONG_POLL_TIMEOUT_S
+    ) -> tuple[int, Optional[ClipboardPayload], str, str]:
+        """
+        Block until seq > since_seq or timeout expires.
+        Returns (current_seq, payload_or_None, hash, sender).
+        If the update came from requester itself, payload is None so requester
+        advances its cursor without re-downloading its own payload.
+        """
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            while self._seq <= since_seq and not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self._seq, None, "", ""
+                self._cond.wait(timeout=remaining)
+            if self._closed or self._seq <= since_seq:
+                return self._seq, None, "", ""
+            if self._sender == requester:
+                return self._seq, None, self._hash, self._sender
+            return self._seq, self._payload, self._hash, self._sender
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+def make_hub_handler(state: HubState):
+    class HubHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:
+            LOG.debug("HTTP %s - %s", self.address_string(), fmt % args)
+
+        def _check_auth(self) -> bool:
+            auth = self.headers.get("Authorization", "")
+            prefix = "Bearer "
+            if not auth.startswith(prefix):
+                self._send_json(401, {"error": "missing bearer token"})
+                return False
+            if not state.verify_token(auth[len(prefix) :]):
+                self._send_json(403, {"error": "invalid token"})
+                return False
+            return True
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/health":
+                self._send_json(200, {"ok": True})
+                return
+            if parsed.path == "/wait":
+                if not self._check_auth():
+                    return
+                qs = urllib.parse.parse_qs(parsed.query)
+                try:
+                    since = int(qs.get("since", ["0"])[0])
+                    timeout_s = min(
+                        max(float(qs.get("timeout", [str(LONG_POLL_TIMEOUT_S)])[0]), 1.0),
+                        60.0,
+                    )
+                except ValueError:
+                    self._send_json(400, {"error": "invalid query params"})
+                    return
+                requester = self.headers.get("X-Device-Id", "")
+                seq, payload, digest, sender = state.wait_for_update(
+                    since, requester, timeout_s=timeout_s
+                )
+                if payload is None:
+                    self.send_response(204)
+                    self.send_header("X-Clip-Seq", str(seq))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", CONTENT_TYPE_BY_KIND[payload.kind])
+                self.send_header("Content-Length", str(len(payload.data)))
+                self.send_header("X-Clip-Kind", payload.kind)
+                self.send_header("X-Clip-Seq", str(seq))
+                self.send_header("X-Clip-Hash", digest)
+                self.send_header("X-Clip-Sender", sender)
+                self.end_headers()
+                self.wfile.write(payload.data)
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path not in ("/payload", "/image"):
+                self._send_json(404, {"error": "not found"})
+                return
+            if not self._check_auth():
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                self._send_json(400, {"error": "invalid content-length"})
+                return
+            if length <= 0:
+                self._send_json(400, {"error": "empty body"})
+                return
+            if length > state.max_bytes:
+                self._send_json(413, {"error": "payload too large"})
+                return
+
+            content_type = self.headers.get("Content-Type", "image/png").split(";")[0].strip().lower()
+            kind = self.headers.get("X-Clip-Kind") or KIND_BY_CONTENT_TYPE.get(content_type, "")
+            if kind not in CONTENT_TYPE_BY_KIND:
+                self._send_json(415, {"error": f"unsupported content-type: {content_type}"})
+                return
+
+            body = self.rfile.read(length)
+            sender = self.headers.get("X-Device-Id", "unknown")
+            try:
+                changed, seq, digest = state.publish(ClipboardPayload(kind=kind, data=body), sender)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(
+                200,
+                {
+                    "status": "ok" if changed else "duplicate",
+                    "kind": kind,
+                    "seq": seq,
+                    "hash": digest,
+                },
+            )
+
+    return HubHandler
+
+
+# ---------------------------------------------------------------------------
+# Local Sync Controller (used by both Hub host and remote Clients)
+# ---------------------------------------------------------------------------
+
+class ClipboardSyncAgent:
+    """Watches the local OS clipboard for images/files and syncs them with the hub."""
+
+    def __init__(
+        self,
+        clipboard: ClipboardBackend,
+        device_id: str,
+        poll_ms: int = DEFAULT_POLL_MS,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        inbox_dir: Optional[Path] = None,
+        local_hub: Optional[HubState] = None,
+        hub_url: Optional[str] = None,
+        token: str = "",
+    ) -> None:
+        if local_hub is None and not hub_url:
+            raise ValueError("Either local_hub or hub_url must be provided")
+        self.clipboard = clipboard
+        self.device_id = device_id
+        self.poll_s = max(poll_ms / 1000.0, 0.1)
+        self.max_bytes = max_bytes
+        self.inbox_dir = inbox_dir or default_inbox_dir()
+        self.local_hub = local_hub
+        self.hub_url = hub_url.rstrip("/") if hub_url else None
+        self.token = token
+
+        self._stop = threading.Event()
+        self._state_lock = threading.Lock()
+        self._last_seq = -1
+        self._last_hash = ""
+        self._remote_seq = 0
+
+    def _apply_incoming(
+        self, payload: ClipboardPayload, seq: int, digest: str, sender: str
+    ) -> None:
+        with self._state_lock:
+            if digest == self._last_hash:
+                return
+            ok = False
+            if payload.kind == KIND_IMAGE:
+                ok = self.clipboard.write_png(payload.data)
+            elif payload.kind == KIND_FILES:
+                try:
+                    batch_label = f"{seq}_{digest[:10]}"
+                    extracted = extract_zip_to_inbox(
+                        payload.data,
+                        inbox_dir=self.inbox_dir,
+                        batch_label=batch_label,
+                        max_bytes=self.max_bytes,
+                    )
+                    ok = self.clipboard.write_files(extracted)
+                except Exception as exc:
+                    LOG.warning("Failed to extract incoming file bundle: %s", exc)
+                    ok = False
+            if ok:
+                self._last_hash = digest
+                self._last_seq = self.clipboard.get_sequence_number()
+                LOG.info(
+                    "Applied incoming %s from=%s size=%d bytes hash=%s",
+                    payload.kind,
+                    sender,
+                    len(payload.data),
+                    digest[:12],
+                )
+
+    def _push_outgoing(self, payload: ClipboardPayload) -> None:
+        if len(payload.data) > self.max_bytes:
+            LOG.warning(
+                "Skipping local %s: %d bytes > max %d",
+                payload.kind,
+                len(payload.data),
+                self.max_bytes,
+            )
+            return
+        digest = sha256_hex(payload.data)
+        with self._state_lock:
+            if digest == self._last_hash:
+                return
+            self._last_hash = digest
+
+        if self.local_hub is not None:
+            try:
+                self.local_hub.publish(payload, self.device_id)
+            except Exception as exc:
+                LOG.warning("Local hub publish failed: %s", exc)
+            return
+
+        assert self.hub_url is not None
+        req = urllib.request.Request(
+            f"{self.hub_url}/payload",
+            data=payload.data,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": CONTENT_TYPE_BY_KIND[payload.kind],
+                "X-Clip-Kind": payload.kind,
+                "X-Device-Id": self.device_id,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                LOG.info(
+                    "Uploaded local %s size=%d bytes hash=%s (HTTP %d)",
+                    payload.kind,
+                    len(payload.data),
+                    digest[:12],
+                    resp.status,
+                )
+        except Exception as exc:
+            LOG.warning("Upload to hub failed: %s", exc)
+
+    def _local_watch_loop(self) -> None:
+        with self._state_lock:
+            self._last_seq = self.clipboard.get_sequence_number()
+        LOG.info(
+            "Watching local clipboard for images & files (device=%s, initial_seq=%d)",
+            self.device_id,
+            self._last_seq,
+        )
+
+        while not self._stop.is_set():
+            try:
+                seq = self.clipboard.get_sequence_number()
+                with self._state_lock:
+                    unchanged = seq == self._last_seq
+                if not unchanged:
+                    with self._state_lock:
+                        self._last_seq = seq
+                    if self.clipboard.has_syncable_content():
+                        payload = self.clipboard.read_payload(self.inbox_dir, self.max_bytes)
+                        if payload is not None:
+                            self._push_outgoing(payload)
+            except Exception as exc:
+                LOG.warning("Local clipboard watcher error: %s", exc)
+            self._stop.wait(self.poll_s)
+
+    def _remote_listen_loop(self) -> None:
+        if self.local_hub is not None:
+            while not self._stop.is_set():
+                seq, payload, digest, sender = self.local_hub.wait_for_update(
+                    self._remote_seq, self.device_id, timeout_s=5.0
+                )
+                self._remote_seq = seq
+                if payload is not None:
+                    self._apply_incoming(payload, seq, digest, sender)
+            return
+
+        assert self.hub_url is not None
+        backoff_s = 1.0
+        while not self._stop.is_set():
+            url = f"{self.hub_url}/wait?since={self._remote_seq}&timeout={LONG_POLL_TIMEOUT_S}"
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "X-Device-Id": self.device_id,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=LONG_POLL_TIMEOUT_S + 10) as resp:
+                    backoff_s = 1.0
+                    seq_hdr = resp.headers.get("X-Clip-Seq")
+                    if seq_hdr and seq_hdr.isdigit():
+                        self._remote_seq = int(seq_hdr)
+                    if resp.status == 200:
+                        data = resp.read()
+                        ct = resp.headers.get("Content-Type", "image/png").split(";")[0].strip().lower()
+                        kind = resp.headers.get("X-Clip-Kind") or KIND_BY_CONTENT_TYPE.get(ct, KIND_IMAGE)
+                        digest = resp.headers.get("X-Clip-Hash") or sha256_hex(data)
+                        sender = resp.headers.get("X-Clip-Sender") or "hub"
+                        if is_valid_payload(kind, data):
+                            self._apply_incoming(
+                                ClipboardPayload(kind=kind, data=data),
+                                self._remote_seq,
+                                digest,
+                                sender,
+                            )
+            except urllib.error.HTTPError as exc:
+                LOG.warning("Hub returned HTTP %d; retrying in %.1fs", exc.code, backoff_s)
+                self._stop.wait(backoff_s)
+                backoff_s = min(backoff_s * 2.0, 15.0)
+            except Exception as exc:
+                LOG.debug("Hub connection error (%s); retrying in %.1fs", exc, backoff_s)
+                self._stop.wait(backoff_s)
+                backoff_s = min(backoff_s * 2.0, 15.0)
+
+    def start(self) -> list[threading.Thread]:
+        t_local = threading.Thread(target=self._local_watch_loop, name="local-watch", daemon=True)
+        t_remote = threading.Thread(target=self._remote_listen_loop, name="remote-listen", daemon=True)
+        t_local.start()
+        t_remote.start()
+        return [t_local, t_remote]
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.clipboard.stop()
+
+
+# ---------------------------------------------------------------------------
+# Config & CLI
+# ---------------------------------------------------------------------------
+
+def save_config(path: Path, cfg: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    if not IS_WINDOWS:
+        os.chmod(path, 0o600)
+
+
+def load_config(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def get_local_lan_ips() -> list[str]:
+    ips: list[str] = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ips.append(s.getsockname()[0])
+    except OSError:
+        pass
+    return ips
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="LAN clipboard image & file sync (Windows/macOS)")
+    parser.add_argument("--config", type=Path, default=default_config_path(), help="Config JSON path")
+    parser.add_argument("--init-hub", action="store_true", help="Create hub config with a new secret token")
+    parser.add_argument("--init-client", action="store_true", help="Create client config pointing to hub")
+    parser.add_argument("--hub-url", type=str, help="Hub URL for --init-client (e.g. http://192.168.1.10:8765)")
+    parser.add_argument("--token", type=str, help="Shared secret token")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Hub listen port")
+    parser.add_argument("--device-id", type=str, default=socket.gethostname(), help="Friendly device ID")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
+    if args.init_hub:
+        token = args.token or secrets.token_urlsafe(24)
+        cfg = {
+            "mode": "hub",
+            "host": "0.0.0.0",
+            "port": args.port,
+            "token": token,
+            "device_id": args.device_id,
+            "poll_ms": DEFAULT_POLL_MS,
+            "max_bytes": DEFAULT_MAX_BYTES,
+        }
+        save_config(args.config, cfg)
+        lan_ips = get_local_lan_ips()
+        host_hint = lan_ips[0] if lan_ips else socket.gethostname()
+        print(f"Hub config written to: {args.config}")
+        print(f"Shared token:          {token}")
+        print("\nRun on each client machine:")
+        print(f"  python3 clipimg.py --init-client --hub-url http://{host_hint}:{args.port} --token {token}")
+        return 0
+
+    if args.init_client:
+        if not args.hub_url or not args.token:
+            parser.error("--init-client requires both --hub-url and --token")
+        cfg = {
+            "mode": "client",
+            "hub_url": args.hub_url.rstrip("/"),
+            "token": args.token,
+            "device_id": args.device_id,
+            "poll_ms": DEFAULT_POLL_MS,
+            "max_bytes": DEFAULT_MAX_BYTES,
+        }
+        save_config(args.config, cfg)
+        print(f"Client config written to: {args.config}")
+        return 0
+
+    if not args.config.exists():
+        print(
+            f"Config not found at {args.config}.\n"
+            "Run --init-hub on the host machine or --init-client on a client machine first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    cfg = load_config(args.config)
+    mode = cfg.get("mode")
+    token = cfg.get("token", "")
+    device_id = cfg.get("device_id") or socket.gethostname()
+    poll_ms = int(cfg.get("poll_ms", DEFAULT_POLL_MS))
+    max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
+    inbox_dir = Path(cfg["inbox_dir"]) if cfg.get("inbox_dir") else default_inbox_dir()
+
+    clipboard = create_clipboard_backend()
+    server: Optional[ThreadingHTTPServer] = None
+    hub_state: Optional[HubState] = None
+
+    if mode == "hub":
+        host = cfg.get("host", "0.0.0.0")
+        port = int(cfg.get("port", DEFAULT_PORT))
+        hub_state = HubState(token=token, max_bytes=max_bytes)
+        server = ThreadingHTTPServer((host, port), make_hub_handler(hub_state))
+        server.daemon_threads = True
+        server_thread = threading.Thread(target=server.serve_forever, name="http-hub", daemon=True)
+        server_thread.start()
+        LOG.info("clipimg hub listening on %s:%d (device=%s)", host, port, device_id)
+        agent = ClipboardSyncAgent(
+            clipboard=clipboard,
+            device_id=device_id,
+            poll_ms=poll_ms,
+            max_bytes=max_bytes,
+            inbox_dir=inbox_dir,
+            local_hub=hub_state,
+            token=token,
+        )
+    elif mode == "client":
+        hub_url = cfg["hub_url"]
+        LOG.info("clipimg client connecting to %s (device=%s)", hub_url, device_id)
+        agent = ClipboardSyncAgent(
+            clipboard=clipboard,
+            device_id=device_id,
+            poll_ms=poll_ms,
+            max_bytes=max_bytes,
+            inbox_dir=inbox_dir,
+            hub_url=hub_url,
+            token=token,
+        )
+    else:
+        print(f"Unknown mode in {args.config}: {mode!r}", file=sys.stderr)
+        return 1
+
+    agent.start()
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        LOG.info("Shutting down clipimg...")
+    finally:
+        agent.stop()
+        if hub_state is not None:
+            hub_state.close()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
