@@ -4,17 +4,20 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
+import os
 import platform
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 import zipfile
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
@@ -304,6 +307,117 @@ class TestClipImgHubAndSync(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail("Timed out waiting for clipboard sync")
+
+
+class TestHostileOrRestartedHub(unittest.TestCase):
+    """What a client does when the hub misbehaves, restarts or is unreachable."""
+
+    def _agent(self, clipboard: FakeClipboard, inbox: Path, hub_url: str) -> clipimg.ClipboardSyncAgent:
+        return clipimg.ClipboardSyncAgent(
+            clipboard=clipboard, device_id="client", inbox_dir=inbox, hub_url=hub_url, token="t"
+        )
+
+    def test_batch_label_cannot_delete_or_write_outside_inbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            inbox = home / ".clipimg" / "inbox"
+            inbox.mkdir(parents=True)
+            precious = home / "precious.txt"
+            precious.write_text("keep me", encoding="utf-8")
+            sample = Path(tmp) / "a.txt"
+            sample.write_text("x", encoding="utf-8")
+            bundle = clipimg.pack_files_to_zip([sample])
+            with self.assertRaises(ValueError):
+                clipimg.extract_zip_to_inbox(bundle, inbox, batch_label="5_/../../../")
+            self.assertTrue(precious.exists())
+
+    def test_hub_supplied_hash_is_not_trusted(self) -> None:
+        sent_hash = "/../../../"
+
+        class LyingHub(BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(PNG_1X1_RED)))
+                self.send_header("X-Clip-Seq", "1")
+                self.send_header("X-Clip-Hash", sent_hash)
+                self.end_headers()
+                self.wfile.write(PNG_1X1_RED)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LyingHub)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = self._agent(FakeClipboard(), Path(tmp), f"http://127.0.0.1:{server.server_address[1]}")
+            seen: list[str] = []
+
+            def record(payload, seq, digest, sender) -> None:
+                seen.append(digest)
+                agent._stop.set()
+
+            with unittest.mock.patch.object(agent, "_apply_incoming", record):
+                agent._remote_listen_loop()
+        server.shutdown()
+        server.server_close()
+        self.assertEqual(seen, [hashlib.sha256(PNG_1X1_RED).hexdigest()])
+
+    def test_client_ahead_of_a_restarted_hub_still_gets_the_next_copy(self) -> None:
+        restarted = clipimg.HubState(token="t")
+        restarted.publish(clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED), "desktop")
+        seq, payload, _, _ = restarted.wait_for_update(57, "client", timeout_s=0.1)
+        self.assertEqual(seq, 1)
+        self.assertIsNotNone(payload)
+
+    def test_copying_again_after_a_failed_upload_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = self._agent(FakeClipboard(), Path(tmp), "http://127.0.0.1:1")
+            attempts: list[str] = []
+
+            def refuse(*args, **kwargs):
+                attempts.append("upload")
+                raise urllib.error.URLError("refused")
+
+            payload = clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED)
+            with unittest.mock.patch("urllib.request.OpenerDirector.open", refuse):
+                agent._push_outgoing(payload)
+                agent._push_outgoing(payload)
+            self.assertEqual(len(attempts), 2)
+
+    def test_token_is_never_sent_through_a_configured_proxy(self) -> None:
+        reached_proxy: list[str] = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                reached_proxy.append(self.headers.get("Authorization", ""))
+                self.send_error(502)
+
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        proxy.daemon_threads = True
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        env = {"http_proxy": f"http://127.0.0.1:{proxy.server_address[1]}", "no_proxy": ""}
+        fresh_opener = unittest.mock.patch.object(urllib.request, "_opener", None)
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, env), fresh_opener:
+            agent = self._agent(FakeClipboard(), Path(tmp), "http://127.0.0.1:1")
+            agent._push_outgoing(clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED))
+        proxy.shutdown()
+        proxy.server_close()
+        self.assertEqual(reached_proxy, [])
+
+    def test_non_ascii_token_is_rejected_not_crashed_on(self) -> None:
+        self.assertFalse(clipimg.HubState(token="t").verify_token("caf\u00e9"))
+
+    def test_archive_names_with_control_characters_are_rejected(self) -> None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("a\n/etc/passwd", "x")
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+            clipimg.extract_zip_to_inbox(buf.getvalue(), Path(tmp), "1_a")
 
 
 @unittest.skipUnless(platform.system() == "Windows", "Windows-only backend checks")
