@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for clipimg.py (images + files)."""
+"""Unit and integration tests for clipcarry.py (images + files)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-import clipimg
+import clipcarry
 
 PNG_1X1_RED = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -34,7 +34,7 @@ PNG_1X1_BLUE = base64.b64decode(
 )
 
 
-class FakeClipboard(clipimg.ClipboardBackend):
+class FakeClipboard(clipcarry.ClipboardBackend):
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._seq = 1
@@ -63,17 +63,17 @@ class FakeClipboard(clipimg.ClipboardBackend):
         with self._lock:
             return self._files is not None or self._png is not None
 
-    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[clipimg.ClipboardPayload]:
+    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[clipcarry.ClipboardPayload]:
         with self._lock:
             files = list(self._files) if self._files is not None else None
             png = self._png
         if files is not None:
-            if clipimg._paths_inside_dir(files, inbox_dir):
+            if clipcarry._paths_inside_dir(files, inbox_dir):
                 return None
-            zip_bytes = clipimg.pack_files_to_zip(files, max_bytes=max_bytes)
-            return clipimg.ClipboardPayload(kind=clipimg.KIND_FILES, data=zip_bytes) if zip_bytes else None
+            zip_bytes = clipcarry.pack_files_to_zip(files, max_bytes=max_bytes)
+            return clipcarry.ClipboardPayload(kind=clipcarry.KIND_FILES, data=zip_bytes) if zip_bytes else None
         if png is not None:
-            return clipimg.ClipboardPayload(kind=clipimg.KIND_IMAGE, data=png)
+            return clipcarry.ClipboardPayload(kind=clipcarry.KIND_IMAGE, data=png)
         return None
 
     def write_png(self, png_bytes: bytes) -> bool:
@@ -114,13 +114,13 @@ class TestFilePackingAndExtraction(unittest.TestCase):
             (src_dir / "nested" / "Helper.kt").write_text("object Helper\n", encoding="utf-8")
             (src_dir / "empty_dir").mkdir()
 
-            z1 = clipimg.pack_files_to_zip([src_file, src_dir], max_bytes=1024 * 1024)
-            z2 = clipimg.pack_files_to_zip([src_file, src_dir], max_bytes=1024 * 1024)
+            z1 = clipcarry.pack_files_to_zip([src_file, src_dir], max_bytes=1024 * 1024)
+            z2 = clipcarry.pack_files_to_zip([src_file, src_dir], max_bytes=1024 * 1024)
             self.assertIsNotNone(z1)
             self.assertEqual(z1, z2)  # Deterministic hashing
 
             inbox = root / "inbox"
-            extracted = clipimg.extract_zip_to_inbox(z1, inbox, batch_label="1_abc", max_bytes=1024 * 1024)
+            extracted = clipcarry.extract_zip_to_inbox(z1, inbox, batch_label="1_abc", max_bytes=1024 * 1024)
             names = sorted(p.name for p in extracted)
             self.assertEqual(names, ["Main.kt", "pkg"])
 
@@ -135,44 +135,44 @@ class TestFilePackingAndExtraction(unittest.TestCase):
             root = Path(tmp)
             big = root / "big.bin"
             big.write_bytes(b"A" * 2048)
-            self.assertIsNone(clipimg.pack_files_to_zip([big], max_bytes=1024))
+            self.assertIsNone(clipcarry.pack_files_to_zip([big], max_bytes=1024))
 
             # Zip-slip attempt
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w") as zf:
                 zf.writestr("../escape.txt", "nope")
             with self.assertRaises(ValueError):
-                clipimg.extract_zip_to_inbox(buf.getvalue(), root / "inbox", "bad", max_bytes=1024 * 1024)
+                clipcarry.extract_zip_to_inbox(buf.getvalue(), root / "inbox", "bad", max_bytes=1024 * 1024)
 
             # Zip-bomb (compressed tiny, expands past max_bytes)
             buf2 = io.BytesIO()
             with zipfile.ZipFile(buf2, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("bomb.txt", b"0" * 50000)
             with self.assertRaises(ValueError):
-                clipimg.extract_zip_to_inbox(buf2.getvalue(), root / "inbox", "bomb", max_bytes=4096)
+                clipcarry.extract_zip_to_inbox(buf2.getvalue(), root / "inbox", "bomb", max_bytes=4096)
 
     def test_inbox_pruning_keeps_latest_batches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sample = root / "a.txt"
             sample.write_text("x", encoding="utf-8")
-            z = clipimg.pack_files_to_zip([sample])
+            z = clipcarry.pack_files_to_zip([sample])
             assert z is not None
             inbox = root / "inbox"
             for i in range(5):
-                clipimg.extract_zip_to_inbox(z, inbox, batch_label=f"batch_{i}", keep_batches=2)
+                clipcarry.extract_zip_to_inbox(z, inbox, batch_label=f"batch_{i}", keep_batches=2)
                 time.sleep(0.02)
             remaining = [d.name for d in inbox.iterdir() if d.is_dir()]
             self.assertEqual(len(remaining), 2)
             self.assertIn("batch_4", remaining)
 
 
-class TestClipImgHubAndSync(unittest.TestCase):
+class TestClipCarryHubAndSync(unittest.TestCase):
     def setUp(self) -> None:
         self.token = "test-secret-token-123"
-        self.hub_state = clipimg.HubState(token=self.token, max_bytes=64 * 1024)
+        self.hub_state = clipcarry.HubState(token=self.token, max_bytes=64 * 1024)
         self.server = ThreadingHTTPServer(
-            ("127.0.0.1", 0), clipimg.make_hub_handler(self.hub_state)
+            ("127.0.0.1", 0), clipcarry.make_hub_handler(self.hub_state)
         )
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
@@ -218,7 +218,7 @@ class TestClipImgHubAndSync(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 400)
         ctx.exception.close()
 
-        oversized = clipimg.PNG_MAGIC + (b"\x00" * (70 * 1024))
+        oversized = clipcarry.PNG_MAGIC + (b"\x00" * (70 * 1024))
         req2 = urllib.request.Request(
             f"{self.base_url}/payload",
             data=oversized,
@@ -237,7 +237,7 @@ class TestClipImgHubAndSync(unittest.TestCase):
             cb_win2 = FakeClipboard()
             cb_mac = FakeClipboard()
 
-            agent_hub = clipimg.ClipboardSyncAgent(
+            agent_hub = clipcarry.ClipboardSyncAgent(
                 clipboard=cb_hub,
                 device_id="win-desktop",
                 poll_ms=50,
@@ -245,7 +245,7 @@ class TestClipImgHubAndSync(unittest.TestCase):
                 local_hub=self.hub_state,
                 token=self.token,
             )
-            agent_win2 = clipimg.ClipboardSyncAgent(
+            agent_win2 = clipcarry.ClipboardSyncAgent(
                 clipboard=cb_win2,
                 device_id="win-laptop",
                 poll_ms=50,
@@ -253,7 +253,7 @@ class TestClipImgHubAndSync(unittest.TestCase):
                 hub_url=self.base_url,
                 token=self.token,
             )
-            agent_mac = clipimg.ClipboardSyncAgent(
+            agent_mac = clipcarry.ClipboardSyncAgent(
                 clipboard=cb_mac,
                 device_id="macbook",
                 poll_ms=50,
@@ -315,23 +315,23 @@ class TestClipImgHubAndSync(unittest.TestCase):
 class TestHostileOrRestartedHub(unittest.TestCase):
     """What a client does when the hub misbehaves, restarts or is unreachable."""
 
-    def _agent(self, clipboard: FakeClipboard, inbox: Path, hub_url: str) -> clipimg.ClipboardSyncAgent:
-        return clipimg.ClipboardSyncAgent(
+    def _agent(self, clipboard: FakeClipboard, inbox: Path, hub_url: str) -> clipcarry.ClipboardSyncAgent:
+        return clipcarry.ClipboardSyncAgent(
             clipboard=clipboard, device_id="client", inbox_dir=inbox, hub_url=hub_url, token="t"
         )
 
     def test_batch_label_cannot_delete_or_write_outside_inbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
-            inbox = home / ".clipimg" / "inbox"
+            inbox = home / ".clipcarry" / "inbox"
             inbox.mkdir(parents=True)
             precious = home / "precious.txt"
             precious.write_text("keep me", encoding="utf-8")
             sample = Path(tmp) / "a.txt"
             sample.write_text("x", encoding="utf-8")
-            bundle = clipimg.pack_files_to_zip([sample])
+            bundle = clipcarry.pack_files_to_zip([sample])
             with self.assertRaises(ValueError):
-                clipimg.extract_zip_to_inbox(bundle, inbox, batch_label="5_/../../../")
+                clipcarry.extract_zip_to_inbox(bundle, inbox, batch_label="5_/../../../")
             self.assertTrue(precious.exists())
 
     def test_hub_supplied_hash_is_not_trusted(self) -> None:
@@ -368,8 +368,8 @@ class TestHostileOrRestartedHub(unittest.TestCase):
         self.assertEqual(seen, [hashlib.sha256(PNG_1X1_RED).hexdigest()])
 
     def test_client_ahead_of_a_restarted_hub_still_gets_the_next_copy(self) -> None:
-        restarted = clipimg.HubState(token="t")
-        restarted.publish(clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED), "desktop")
+        restarted = clipcarry.HubState(token="t")
+        restarted.publish(clipcarry.ClipboardPayload(clipcarry.KIND_IMAGE, PNG_1X1_RED), "desktop")
         seq, payload, _, _ = restarted.wait_for_update(57, "client", timeout_s=0.1)
         self.assertEqual(seq, 1)
         self.assertIsNotNone(payload)
@@ -383,7 +383,7 @@ class TestHostileOrRestartedHub(unittest.TestCase):
                 attempts.append("upload")
                 raise urllib.error.URLError("refused")
 
-            payload = clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED)
+            payload = clipcarry.ClipboardPayload(clipcarry.KIND_IMAGE, PNG_1X1_RED)
             with unittest.mock.patch("urllib.request.OpenerDirector.open", refuse):
                 agent._push_outgoing(payload)
                 agent._push_outgoing(payload)
@@ -407,39 +407,39 @@ class TestHostileOrRestartedHub(unittest.TestCase):
         fresh_opener = unittest.mock.patch.object(urllib.request, "_opener", None)
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, env), fresh_opener:
             agent = self._agent(FakeClipboard(), Path(tmp), "http://127.0.0.1:1")
-            agent._push_outgoing(clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED))
+            agent._push_outgoing(clipcarry.ClipboardPayload(clipcarry.KIND_IMAGE, PNG_1X1_RED))
         proxy.shutdown()
         proxy.server_close()
         self.assertEqual(reached_proxy, [])
 
     def test_non_ascii_token_is_rejected_not_crashed_on(self) -> None:
-        self.assertFalse(clipimg.HubState(token="t").verify_token("caf\u00e9"))
+        self.assertFalse(clipcarry.HubState(token="t").verify_token("caf\u00e9"))
 
     def test_archive_names_with_control_characters_are_rejected(self) -> None:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as zf:
             zf.writestr("a\n/etc/passwd", "x")
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
-            clipimg.extract_zip_to_inbox(buf.getvalue(), Path(tmp), "1_a")
+            clipcarry.extract_zip_to_inbox(buf.getvalue(), Path(tmp), "1_a")
 
 
-@unittest.skipUnless(clipimg.find_openssl(), "needs openssl to create a certificate")
+@unittest.skipUnless(clipcarry.find_openssl(), "needs openssl to create a certificate")
 class TestPinnedTls(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls._tmp.name)
         cls.cert, cls.key = cls.dir / "hub-cert.pem", cls.dir / "hub-key.pem"
-        clipimg.create_certificate(cls.cert, cls.key)
+        clipcarry.create_certificate(cls.cert, cls.key)
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
 
     def setUp(self) -> None:
-        self.hub = clipimg.HubState(token="t")
-        context = clipimg.server_tls_context(self.cert, self.key)
-        self.server = clipimg.HubServer(("127.0.0.1", 0), self.hub, context)
+        self.hub = clipcarry.HubState(token="t")
+        context = clipcarry.server_tls_context(self.cert, self.key)
+        self.server = clipcarry.HubServer(("127.0.0.1", 0), self.hub, context)
         self.url = f"https://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -449,14 +449,14 @@ class TestPinnedTls(unittest.TestCase):
         self.server.server_close()
 
     def _push(self, fingerprint: str) -> None:
-        agent = clipimg.ClipboardSyncAgent(
+        agent = clipcarry.ClipboardSyncAgent(
             clipboard=FakeClipboard(), device_id="c", inbox_dir=self.dir / "inbox",
             hub_url=self.url, token="t", fingerprint=fingerprint,
         )
-        agent._push_outgoing(clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED))
+        agent._push_outgoing(clipcarry.ClipboardPayload(clipcarry.KIND_IMAGE, PNG_1X1_RED))
 
     def test_matching_fingerprint_syncs(self) -> None:
-        self._push(clipimg.certificate_fingerprint(self.cert))
+        self._push(clipcarry.certificate_fingerprint(self.cert))
         self.assertEqual(self.hub.wait_for_update(0, "other", timeout_s=0.1)[1].data, PNG_1X1_RED)
 
     def test_other_certificate_is_refused_before_the_token_is_sent(self) -> None:
@@ -470,7 +470,7 @@ class TestPinnedTls(unittest.TestCase):
 
     def test_silent_connection_does_not_block_other_clients(self) -> None:
         with socket.create_connection(self.server.server_address):
-            self._push(clipimg.certificate_fingerprint(self.cert))
+            self._push(clipcarry.certificate_fingerprint(self.cert))
         self.assertEqual(self.hub.wait_for_update(0, "other", timeout_s=0.1)[0], 1)
 
     @unittest.skipIf(platform.system() == "Windows", "POSIX permissions")
@@ -481,35 +481,35 @@ class TestPinnedTls(unittest.TestCase):
         hub_cfg, client_cfg = self.dir / "h" / "config.json", self.dir / "c" / "config.json"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(clipimg.main(["--config", str(hub_cfg), "--init-hub"]), 0)
+            self.assertEqual(clipcarry.main(["--config", str(hub_cfg), "--init-hub"]), 0)
             command = next(line for line in out.getvalue().splitlines() if "--init-client" in line)
-            self.assertEqual(clipimg.main(["--config", str(client_cfg), *command.split()[2:]]), 0)
+            self.assertEqual(clipcarry.main(["--config", str(client_cfg), *command.split()[2:]]), 0)
         hub = json.loads(hub_cfg.read_text(encoding="utf-8"))
         client = json.loads(client_cfg.read_text(encoding="utf-8"))
         self.assertEqual(client["token"], hub["token"])
         self.assertTrue(client["hub_url"].startswith("https://"))
-        self.assertEqual(client["fingerprint"], clipimg.certificate_fingerprint(Path(hub["tls_cert"])))
+        self.assertEqual(client["fingerprint"], clipcarry.certificate_fingerprint(Path(hub["tls_cert"])))
 
 
 class TestFileUris(unittest.TestCase):
     def test_parses_both_linux_file_clipboard_formats(self) -> None:
         expected = [Path("/home/u/a b.txt"), Path("/home/u/caf\u00e9.png")]
         uris = "file:///home/u/a%20b.txt", "file://localhost/home/u/caf%C3%A9.png"
-        self.assertEqual(clipimg.parse_file_uris("\r\n".join(uris) + "\r\n"), expected)
-        self.assertEqual(clipimg.parse_file_uris("copy\n" + "\n".join(uris)), expected)
+        self.assertEqual(clipcarry.parse_file_uris("\r\n".join(uris) + "\r\n"), expected)
+        self.assertEqual(clipcarry.parse_file_uris("copy\n" + "\n".join(uris)), expected)
 
     def test_ignores_web_links_and_remote_hosts(self) -> None:
-        self.assertEqual(clipimg.parse_file_uris("https://x.test/a.png\nfile://nas/share/a.png\n#c"), [])
+        self.assertEqual(clipcarry.parse_file_uris("https://x.test/a.png\nfile://nas/share/a.png\n#c"), [])
 
 
 @unittest.skipUnless(
-    os.environ.get("CLIPIMG_TEST_REAL_CLIPBOARD"), "overwrites the clipboard; opt in with an env var"
+    os.environ.get("CLIPCARRY_TEST_REAL_CLIPBOARD"), "overwrites the clipboard; opt in with an env var"
 )
 class TestRealClipboard(unittest.TestCase):
     """Round trips through this machine's own clipboard."""
 
     def setUp(self) -> None:
-        self.backend = clipimg.create_clipboard_backend()
+        self.backend = clipcarry.create_clipboard_backend()
         self.addCleanup(self.backend.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -527,7 +527,7 @@ class TestRealClipboard(unittest.TestCase):
             self.assertTrue(self.backend.write_png(png))
             self._wait_for_change(before)
             payload = self.backend.read_payload(self.root / "inbox", 1024)
-            self.assertEqual(payload, clipimg.ClipboardPayload(clipimg.KIND_IMAGE, png))
+            self.assertEqual(payload, clipcarry.ClipboardPayload(clipcarry.KIND_IMAGE, png))
 
     def test_file_round_trip_in_each_desktop_format(self) -> None:
         source = self.root / "a b \u00e9.txt"
@@ -549,7 +549,7 @@ class TestRealClipboard(unittest.TestCase):
 @unittest.skipUnless(platform.system() == "Windows", "Windows-only backend checks")
 class TestWindowsBackend(unittest.TestCase):
     def test_win32_sequence_and_format_checks_work(self) -> None:
-        backend = clipimg.WindowsClipboard()
+        backend = clipcarry.WindowsClipboard()
         seq = backend.get_sequence_number()
         self.assertIsInstance(seq, int)
         self.assertGreaterEqual(seq, 0)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-clipimg.py - LAN clipboard image & file sync for Windows, macOS and Linux.
+clipcarry.py - LAN clipboard image & file sync for Windows, macOS and Linux.
 
 Designed to run alongside Deskflow: ignores plain text so Deskflow keeps handling
 mouse, keyboard, and text, while syncing clipboard images (lossless PNG) and
@@ -9,12 +9,12 @@ OS file-drop clipboard) across all connected machines via a hub-and-spoke LAN mo
 
 Usage:
   # Initialize and run hub on the Deskflow host machine:
-  python clipimg.py --init-hub
-  python clipimg.py
+  python clipcarry.py --init-hub
+  python clipcarry.py
 
   # Initialize and run client on another machine:
-  python clipimg.py --init-client --hub-url https://<host-ip>:8765 --token <token> --fingerprint <fingerprint>
-  python clipimg.py
+  python clipcarry.py --init-client --hub-url https://<host-ip>:8765 --token <token> --fingerprint <fingerprint>
+  python clipcarry.py
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ IS_WINDOWS = platform.system() == "Windows"
 IS_MACOS = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
 
-LOG = logging.getLogger("clipimg")
+LOG = logging.getLogger("clipcarry")
 
 
 @dataclass(frozen=True)
@@ -83,11 +83,11 @@ class ClipboardPayload:
 
 
 def default_config_path() -> Path:
-    return Path.home() / ".clipimg" / "config.json"
+    return Path.home() / ".clipcarry" / "config.json"
 
 
 def default_inbox_dir() -> Path:
-    return Path.home() / ".clipimg" / "inbox"
+    return Path.home() / ".clipcarry" / "inbox"
 
 
 def sha256_hex(data: bytes) -> str:
@@ -466,7 +466,7 @@ try {
                 pass
 
     def _read_file_paths(self) -> Optional[list[Path]]:
-        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipimg_rf_")
+        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipcarry_rf_")
         os.close(fd)
         try:
             res = self._run_ps(self._READ_FILES_PS, tmp_path)
@@ -485,7 +485,7 @@ try {
                 pass
 
     def _read_png(self) -> Optional[bytes]:
-        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipimg_ri_")
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipcarry_ri_")
         os.close(fd)
         try:
             res = self._run_ps(self._READ_IMAGE_PS, tmp_path)
@@ -522,7 +522,7 @@ try {
     def write_png(self, png_bytes: bytes) -> bool:
         if not is_valid_png(png_bytes):
             return False
-        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipimg_wi_")
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipcarry_wi_")
         os.close(fd)
         try:
             Path(tmp_path).write_bytes(png_bytes)
@@ -547,7 +547,7 @@ try {
     def write_files(self, paths: list[Path]) -> bool:
         if not paths:
             return False
-        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipimg_wf_")
+        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipcarry_wf_")
         os.close(fd)
         try:
             Path(tmp_path).write_text(
@@ -784,7 +784,7 @@ function run(argv) {
                 pass
 
     def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
-        fd, tmp_path = tempfile.mkstemp(suffix=".tmp", prefix="clipimg_r_")
+        fd, tmp_path = tempfile.mkstemp(suffix=".tmp", prefix="clipcarry_r_")
         os.close(fd)
         try:
             res = self._run_jxa_file(self._READ_JXA, tmp_path)
@@ -814,7 +814,7 @@ function run(argv) {
     def write_png(self, png_bytes: bytes) -> bool:
         if not is_valid_png(png_bytes):
             return False
-        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipimg_wi_")
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipcarry_wi_")
         os.close(fd)
         try:
             Path(tmp_path).write_bytes(png_bytes)
@@ -836,7 +836,7 @@ function run(argv) {
     def write_files(self, paths: list[Path]) -> bool:
         if not paths:
             return False
-        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipimg_wf_")
+        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipcarry_wf_")
         os.close(fd)
         try:
             Path(tmp_path).write_text(
@@ -894,7 +894,7 @@ class LinuxClipboard(ClipboardBackend):
         else:
             raise RuntimeError(
                 "No usable clipboard. Install wl-clipboard (Wayland on KDE, Sway, Hyprland) or "
-                "xclip (X11, and Wayland on GNOME), and start clipimg inside the desktop session."
+                "xclip (X11, and Wayland on GNOME), and start clipcarry inside the desktop session."
             )
         threading.Thread(target=watch, name="linux-clipboard-watch", daemon=True).start()
 
@@ -1291,7 +1291,7 @@ def create_certificate(cert_path: Path, key_path: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         openssl_cfg = Path(tmp) / "req.cnf"
         openssl_cfg.write_text(
-            "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=clipimg\n", encoding="ascii"
+            "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=clipcarry\n", encoding="ascii"
         )
         subprocess.run(
             [
@@ -1647,7 +1647,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Hub config written to: {args.config}")
         print(f"Shared token:          {token}")
         print("\nRun on each client machine:")
-        print(f"  python3 clipimg.py --init-client --hub-url {scheme}://{host_hint}:{args.port} --token {token}{pin_args}")
+        print(f"  python3 clipcarry.py --init-client --hub-url {scheme}://{host_hint}:{args.port} --token {token}{pin_args}")
         return 0
 
     if args.init_client:
@@ -1704,7 +1704,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         server = HubServer((host, port), hub_state, tls_context)
         server_thread = threading.Thread(target=server.serve_forever, name="http-hub", daemon=True)
         server_thread.start()
-        LOG.info("clipimg hub listening on %s:%d (device=%s)", host, port, device_id)
+        LOG.info("clipcarry hub listening on %s:%d (device=%s)", host, port, device_id)
         agent = ClipboardSyncAgent(
             clipboard=clipboard,
             device_id=device_id,
@@ -1716,7 +1716,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     elif mode == "client":
         hub_url = cfg["hub_url"]
-        LOG.info("clipimg client connecting to %s (device=%s)", hub_url, device_id)
+        LOG.info("clipcarry client connecting to %s (device=%s)", hub_url, device_id)
         if not hub_url.startswith("https://"):
             LOG.warning("Unencrypted hub: the token and clipboard are readable on every network you join")
         agent = ClipboardSyncAgent(
@@ -1738,7 +1738,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         while True:
             time.sleep(1.0)
     except KeyboardInterrupt:
-        LOG.info("Shutting down clipimg...")
+        LOG.info("Shutting down clipcarry...")
     finally:
         agent.stop()
         if hub_state is not None:
