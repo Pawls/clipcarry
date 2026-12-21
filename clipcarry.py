@@ -45,7 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional, Union
@@ -88,6 +88,11 @@ LOG = logging.getLogger("clipcarry")
 class ClipboardPayload:
     kind: str  # one of ALL_KINDS
     data: bytes
+    published: float = field(default=0.0, compare=False)  # set by the hub that stores it
+
+    def age_s(self) -> float:
+        """Seconds since the hub stored this copy, counting any time it slept."""
+        return max(time.time() - self.published, 0.0)
 
 
 def default_config_path() -> Path:
@@ -1094,6 +1099,9 @@ class LinuxClipboard(ClipboardBackend):
         self._lock = threading.Lock()
         self._changes = 0
         self._locked = False
+        self._locked_guard = threading.Lock()  # loginctl must not stall change counting
+        self._loginctl = shutil.which("loginctl")
+        self._session_id = ""
         self._lock_checked = -LINUX_LOCK_CHECK_S
         self._stop_event = threading.Event()
         self._watcher_proc: Optional[subprocess.Popen] = None
@@ -1183,27 +1191,32 @@ class LinuxClipboard(ClipboardBackend):
             self._watcher_proc.terminate()
 
     def is_locked(self) -> bool:
-        with self._lock:
+        with self._locked_guard:
             if time.monotonic() - self._lock_checked >= LINUX_LOCK_CHECK_S:
                 self._locked = self._logind_locked()
                 self._lock_checked = time.monotonic()
             return self._locked
 
-    @staticmethod
-    def _logind_locked() -> bool:
+    def _logind_locked(self) -> bool:
+        if self._loginctl is None:
+            return False
+
         def ask(*args: str) -> str:
-            command = ["loginctl", *args, "--value"]
+            command = [self._loginctl, *args, "--value"]
             return subprocess.run(
                 command, capture_output=True, text=True, timeout=5, check=True
             ).stdout.strip()
 
         try:
             # An autostarted service has no XDG_SESSION_ID, so fall back to the user's display.
-            session = os.environ.get("XDG_SESSION_ID") or ask(
-                "show-user", str(os.getuid()), "--property=Display"
+            self._session_id = (
+                self._session_id
+                or os.environ.get("XDG_SESSION_ID")
+                or ask("show-user", str(os.getuid()), "--property=Display")
             )
-            return ask("show-session", session, "--property=LockedHint") == "yes"
+            return ask("show-session", self._session_id, "--property=LockedHint") == "yes"
         except (OSError, subprocess.SubprocessError):
+            self._session_id = ""  # the session may have ended; look it up again
             return False
 
     def get_sequence_number(self) -> int:
@@ -1307,7 +1320,6 @@ class HubState:
         self._hash = ""
         self._payload: Optional[ClipboardPayload] = None
         self._sender = ""
-        self._published = 0.0
         self._closed = False
 
     def verify_token(self, provided: str) -> bool:
@@ -1327,9 +1339,8 @@ class HubState:
         with self._cond:
             self._seq += 1
             self._hash = digest
-            self._payload = payload
+            self._payload = replace(payload, published=time.time())
             self._sender = sender
-            self._published = time.time()
             self._cond.notify_all()
             LOG.info(
                 "Hub stored %s seq=%d from=%s size=%d bytes hash=%s",
@@ -1340,11 +1351,6 @@ class HubState:
                 digest[:12],
             )
             return self._seq, self._hash
-
-    def age_s(self) -> float:
-        """Seconds since the stored copy arrived, counting any time this machine slept."""
-        with self._cond:
-            return max(time.time() - self._published, 0.0)
 
     def wait_for_update(
         self, since_seq: int, requester: str, timeout_s: float = LONG_POLL_TIMEOUT_S
@@ -1443,7 +1449,7 @@ def make_hub_handler(state: HubState):
                     self.send_response(204)
                     self.send_header("X-Clip-Seq", str(seq))
                     if peek:
-                        self.send_header("X-Clip-Age", str(state.age_s()))
+                        self.send_header("X-Clip-Age", str(payload.age_s()))
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -1651,11 +1657,14 @@ class ClipboardSyncAgent:
         self._last_was_received = False
         self._remote_seq = 0
         self._fresh_since = time.time()  # older copies were made while we were away
+        self._wake_by = float("inf")  # the watcher running later than this means we slept
 
     def _check_lock(self) -> bool:
+        """Return whether we are locked, noting any time spent locked or asleep."""
         locked = self.clipboard.is_locked()
-        if locked:
-            self._fresh_since = time.time()
+        now = time.time()
+        if locked or now > self._wake_by:
+            self._fresh_since = now
         return locked
 
     def _may_take(self, age_s: float) -> bool:
@@ -1665,6 +1674,8 @@ class ClipboardSyncAgent:
     def _apply_incoming(
         self, payload: ClipboardPayload, seq: int, digest: str, sender: str
     ) -> None:
+        if self._check_lock():
+            return
         if payload.kind not in self.receive:
             LOG.info("Ignoring incoming %s: this machine does not receive it", payload.kind)
             return
@@ -1763,6 +1774,7 @@ class ClipboardSyncAgent:
         while not self._stop.is_set():
             try:
                 self._check_lock()
+                self._wake_by = float("inf")  # awake; a slow upload below is not sleep
                 seq = self.clipboard.get_sequence_number()
                 with self._state_lock:
                     unchanged = seq == self._last_seq
@@ -1780,10 +1792,8 @@ class ClipboardSyncAgent:
                             self._last_hash = ""  # so the last synced copy can arrive again
             except Exception as exc:
                 LOG.warning("Local clipboard watcher error: %s", exc)
-            before = time.time()
+            self._wake_by = time.time() + self.poll_s + SLEEP_GAP_S
             self._stop.wait(self.poll_s)
-            if time.time() - before > self.poll_s + SLEEP_GAP_S:
-                self._fresh_since = time.time()
 
     def _wait_for_hub(self, peek: bool = False) -> http.client.HTTPResponse:
         query = f"since={self._remote_seq}&timeout={LONG_POLL_TIMEOUT_S}" + ("&peek=1" if peek else "")
@@ -1811,7 +1821,7 @@ class ClipboardSyncAgent:
         kind = resp.headers.get("X-Clip-Kind") or KIND_BY_CONTENT_TYPE.get(ct, KIND_IMAGE)
         digest = sha256_hex(data)
         sender = resp.headers.get("X-Clip-Sender") or "hub"
-        if is_valid_payload(kind, data) and not self._check_lock():
+        if is_valid_payload(kind, data):
             self._apply_incoming(
                 ClipboardPayload(kind=kind, data=data), self._remote_seq, digest, sender
             )
@@ -1823,7 +1833,7 @@ class ClipboardSyncAgent:
                     self._remote_seq, self.device_id, timeout_s=5.0
                 )
                 self._remote_seq = seq
-                if payload is not None and self._may_take(self.local_hub.age_s()):
+                if payload is not None and self._may_take(payload.age_s()):
                     self._apply_incoming(payload, seq, digest, sender)
             return
 
@@ -1838,13 +1848,11 @@ class ClipboardSyncAgent:
                 with self._wait_for_hub(peek=True) as resp:
                     backoff_s = 1.0
                     age = resp.headers.get("X-Clip-Age")
-                    if age is None:  # nothing new, or a hub too old to peek
-                        self._receive(resp)
-                    elif self._may_take(float(age)):
+                    if age is not None and self._may_take(float(age)):
                         with self._wait_for_hub() as body:
                             self._receive(body)
-                    else:
-                        self._remote_seq = int(resp.headers["X-Clip-Seq"])
+                    else:  # nothing new, too old to take, or a hub too old to peek
+                        self._receive(resp)
             except urllib.error.HTTPError as exc:
                 LOG.warning("Hub returned HTTP %d; retrying in %.1fs", exc.code, backoff_s)
                 self._stop.wait(backoff_s)

@@ -36,7 +36,7 @@ A locked machine asks the hub for nothing. After it unlocks, wakes or starts Cli
 - Closing a laptop lid counts only if it locks the screen or puts the machine to sleep.
 - On Linux the lock is read from `loginctl` (`LockedHint`). GNOME and KDE set it; some standalone lockers, such as `swaylock` and `i3lock`, do not.
 - The hub still accepts copies over the network while locked, because it passes them between your other machines. It does not put them on its own clipboard. Make a machine that must receive nothing a client, not the hub.
-- Update `clipcarry.py` on the hub and on every client. With an older hub, a client still downloads the latest copy when it starts or unlocks.
+- Update `clipcarry.py` on the hub and on every client. With an older hub, a client still receives the latest copy onto its clipboard when it starts or unlocks, even one made while it was away.
 
 ## Limits
 
