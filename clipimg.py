@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-clipimg.py - Zero-dependency LAN clipboard image & file sync for Windows and macOS.
+clipimg.py - LAN clipboard image & file sync for Windows, macOS and Linux.
 
 Designed to run alongside Deskflow: ignores plain text so Deskflow keeps handling
 mouse, keyboard, and text, while syncing clipboard images (lossless PNG) and
@@ -13,7 +13,7 @@ Usage:
   python clipimg.py
 
   # Initialize and run client on another machine:
-  python clipimg.py --init-client --hub-url http://<host-ip>:8765 --token <token>
+  python clipimg.py --init-client --hub-url https://<host-ip>:8765 --token <token> --fingerprint <fingerprint>
   python clipimg.py
 """
 
@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import ctypes.util
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import logging
@@ -31,6 +33,7 @@ import platform
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -62,9 +65,13 @@ DEFAULT_MAX_BYTES = 50 * 1024 * 1024  # 50 MB cap for images and file bundles
 DEFAULT_POLL_MS = 400
 DEFAULT_INBOX_KEEP = 5
 LONG_POLL_TIMEOUT_S = 25
+SOCKET_TIMEOUT_S = 120  # stalled connections must not hold a hub thread forever
+CERT_VALID_DAYS = 3650
+MAX_DISCARDED_BODY_BYTES = 1024 * 1024
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MACOS = platform.system() == "Darwin"
+IS_LINUX = platform.system() == "Linux"
 
 LOG = logging.getLogger("clipimg")
 
@@ -218,7 +225,11 @@ def extract_zip_to_inbox(
     and zip-bomb protection. Returns the list of top-level extracted paths.
     """
     inbox_dir.mkdir(parents=True, exist_ok=True)
+    if not IS_WINDOWS:
+        os.chmod(inbox_dir, 0o700)
     batch_dir = (inbox_dir / batch_label).resolve()
+    if batch_dir.parent != inbox_dir.resolve():
+        raise ValueError(f"Unsafe batch label: {batch_label!r}")
     if batch_dir.exists():
         shutil.rmtree(batch_dir, ignore_errors=True)
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -230,7 +241,8 @@ def extract_zip_to_inbox(
     with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
         for info in zf.infolist():
             raw_name = info.filename.replace("\\", "/")
-            if not raw_name or raw_name.startswith("/") or ":" in raw_name:
+            has_control_char = any(ord(c) < 32 for c in raw_name)
+            if not raw_name or raw_name.startswith("/") or ":" in raw_name or has_control_char:
                 raise ValueError(f"Unsafe archive path: {info.filename!r}")
             parts = [p for p in raw_name.split("/") if p]
             if not parts or any(p in (".", "..") for p in parts):
@@ -846,11 +858,194 @@ function run(argv) {
                 pass
 
 
+def parse_file_uris(text: str) -> list[Path]:
+    """Local paths from a text/uri-list or x-special/gnome-copied-files clipboard."""
+    paths = []
+    for line in text.splitlines():
+        uri = urllib.parse.urlsplit(line.strip())
+        if uri.scheme == "file" and uri.netloc in ("", "localhost"):
+            paths.append(Path(os.fsdecode(urllib.parse.unquote_to_bytes(uri.path))))
+    return paths
+
+
+class LinuxClipboard(ClipboardBackend):
+    """
+    Drives wl-clipboard where the Wayland compositor allows background access, and
+    otherwise xclip, which on GNOME reaches the clipboard through XWayland.
+    Both tools can offer only one format per copy, so files go out in the format
+    the running desktop's file manager reads.
+    """
+
+    URI_LIST = "text/uri-list"
+    GNOME_FILES = "x-special/gnome-copied-files"
+    GNOME_FILES_DESKTOPS = {"GNOME", "UNITY", "X-CINNAMON", "MATE", "XFCE", "PANTHEON", "BUDGIE"}
+    XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK = 1
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._changes = 0
+        self._stop_event = threading.Event()
+        self._watcher_proc: Optional[subprocess.Popen] = None
+        self._wayland = self._can_watch_wayland()
+        if self._wayland:
+            watch = self._watch_wayland
+        elif os.environ.get("DISPLAY") and shutil.which("xclip"):
+            watch = self._open_x11_watch()
+        else:
+            raise RuntimeError(
+                "No usable clipboard. Install wl-clipboard (Wayland on KDE, Sway, Hyprland) or "
+                "xclip (X11, and Wayland on GNOME), and start clipimg inside the desktop session."
+            )
+        threading.Thread(target=watch, name="linux-clipboard-watch", daemon=True).start()
+
+    @staticmethod
+    def _can_watch_wayland() -> bool:
+        if not os.environ.get("WAYLAND_DISPLAY") or not shutil.which("wl-paste"):
+            return False
+        # Exits at once when the compositor lacks a data-control protocol, as GNOME's does.
+        probe = subprocess.Popen(
+            ["wl-paste", "--watch", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        try:
+            probe.wait(timeout=0.5)
+            return False
+        except subprocess.TimeoutExpired:
+            probe.kill()
+            probe.wait()
+            return True
+
+    def _count_change(self) -> None:
+        with self._lock:
+            self._changes += 1
+
+    def _watch_wayland(self) -> None:
+        while not self._stop_event.is_set():
+            with subprocess.Popen(
+                ["wl-paste", "--watch", "echo"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            ) as proc:
+                self._watcher_proc = proc
+                for _ in proc.stdout:
+                    self._count_change()
+            self._stop_event.wait(1.0)
+
+    def _open_x11_watch(self):
+        """Subscribe to CLIPBOARD owner changes; returns the blocking loop to run in a thread."""
+        x11_name, xfixes_name = ctypes.util.find_library("X11"), ctypes.util.find_library("Xfixes")
+        if not x11_name or not xfixes_name:
+            raise RuntimeError("libX11 and libXfixes are required (Debian/Ubuntu: libxfixes3)")
+        x11, xfixes = ctypes.CDLL(x11_name), ctypes.CDLL(xfixes_name)
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        xfixes.XFixesQueryExtension.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_int)] * 2
+        xfixes.XFixesSelectSelectionInput.argtypes = [ctypes.c_void_p] + [ctypes.c_ulong] * 3
+
+        display = x11.XOpenDisplay(None)
+        if not display:
+            raise RuntimeError(f"Cannot open X display {os.environ.get('DISPLAY')!r}")
+        event_base, error_base = ctypes.c_int(), ctypes.c_int()
+        if not xfixes.XFixesQueryExtension(display, ctypes.byref(event_base), ctypes.byref(error_base)):
+            raise RuntimeError("The X server lacks the XFIXES extension")
+        xfixes.XFixesSelectSelectionInput(
+            display,
+            x11.XDefaultRootWindow(display),
+            x11.XInternAtom(display, b"CLIPBOARD", False),
+            self.XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK,
+        )
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XSync(display, False)
+
+        def watch() -> None:
+            event = (ctypes.c_long * 24)()  # sizeof(XEvent)
+            while True:
+                x11.XNextEvent(display, ctypes.byref(event))
+                self._count_change()
+
+        return watch
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._watcher_proc is not None:
+            self._watcher_proc.terminate()
+
+    def get_sequence_number(self) -> int:
+        with self._lock:
+            return self._changes
+
+    def has_syncable_content(self) -> bool:
+        return True  # read_payload lists the formats itself
+
+    def _get(self, mime: str) -> bytes:
+        cmd = (
+            ["wl-paste", "--no-newline", "--type", mime]
+            if self._wayland
+            else ["xclip", "-selection", "clipboard", "-o", "-t", mime]
+        )
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+        return res.stdout if res.returncode == 0 else b""
+
+    def _formats(self) -> list[str]:
+        if not self._wayland:
+            return self._get("TARGETS").decode("utf-8", errors="replace").split()
+        res = subprocess.run(
+            ["wl-paste", "--list-types"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15
+        )
+        return res.stdout.decode("utf-8", errors="replace").split()
+
+    def _set(self, mime: str, data: bytes) -> bool:
+        cmd = (
+            ["wl-copy", "--type", mime]
+            if self._wayland
+            else ["xclip", "-selection", "clipboard", "-i", "-t", mime]
+        )
+        # Both tools leave a child serving the clipboard; a captured pipe would never close.
+        res = subprocess.run(
+            cmd, input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15
+        )
+        if res.returncode != 0:
+            LOG.warning("%s failed to set the clipboard (rc=%d)", cmd[0], res.returncode)
+        return res.returncode == 0
+
+    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
+        formats = self._formats()
+        for mime in (self.GNOME_FILES, self.URI_LIST):
+            if mime not in formats:
+                continue
+            paths = parse_file_uris(self._get(mime).decode("utf-8", errors="replace"))
+            if paths:
+                if _paths_inside_dir(paths, inbox_dir):
+                    return None
+                zip_bytes = pack_files_to_zip(paths, max_bytes=max_bytes)
+                return ClipboardPayload(kind=KIND_FILES, data=zip_bytes) if zip_bytes else None
+        if "image/png" in formats:
+            data = self._get("image/png")
+            if is_valid_png(data):
+                return ClipboardPayload(kind=KIND_IMAGE, data=data)
+        return None
+
+    def write_png(self, png_bytes: bytes) -> bool:
+        return is_valid_png(png_bytes) and self._set("image/png", png_bytes)
+
+    def write_files(self, paths: list[Path]) -> bool:
+        if not paths:
+            return False
+        uris = ["file://" + urllib.parse.quote(os.fsencode(p.resolve())) for p in paths]
+        desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+        if self.GNOME_FILES_DESKTOPS.intersection(desktops):
+            return self._set(self.GNOME_FILES, "\n".join(["copy", *uris]).encode())
+        return self._set(self.URI_LIST, "".join(f"{uri}\r\n" for uri in uris).encode())
+
+
 def create_clipboard_backend() -> ClipboardBackend:
     if IS_WINDOWS:
         return WindowsClipboard()
     if IS_MACOS:
         return MacOSClipboard()
+    if IS_LINUX:
+        return LinuxClipboard()
     raise RuntimeError(f"Unsupported OS: {platform.system()}")
 
 
@@ -872,7 +1067,7 @@ class HubState:
         self._closed = False
 
     def verify_token(self, provided: str) -> bool:
-        return bool(provided) and hmac.compare_digest(provided, self.token)
+        return bool(provided) and hmac.compare_digest(provided.encode(), self.token.encode())
 
     def publish(self, payload: ClipboardPayload, sender: str) -> tuple[bool, int, str]:
         """Store a new payload. Returns (changed, seq, sha256)."""
@@ -910,6 +1105,8 @@ class HubState:
         """
         deadline = time.monotonic() + timeout_s
         with self._cond:
+            if since_seq > self._seq:
+                since_seq = 0  # the hub restarted, so the client's cursor is from an older run
             while self._seq <= since_seq and not self._closed:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -930,6 +1127,7 @@ class HubState:
 def make_hub_handler(state: HubState):
     class HubHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT_S
 
         def log_message(self, fmt: str, *args) -> None:
             LOG.debug("HTTP %s - %s", self.address_string(), fmt % args)
@@ -945,8 +1143,21 @@ def make_hub_handler(state: HubState):
                 return False
             return True
 
+        def _abandon_request_body(self) -> None:
+            """Close after this reply, so leftover body bytes are never parsed as a request.
+
+            Closing with unread bytes resets the connection and can lose the reply, so a
+            modest body is read first.
+            """
+            self.close_connection = True
+            length = self.headers.get("Content-Length", "")
+            if self.command == "POST" and length.isdigit():
+                self.rfile.read(min(int(length), MAX_DISCARDED_BODY_BYTES))
+
         def _send_json(self, code: int, payload: dict) -> None:
             body = json.dumps(payload).encode("utf-8")
+            if code >= 400:
+                self._abandon_request_body()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1023,6 +1234,7 @@ def make_hub_handler(state: HubState):
             try:
                 changed, seq, digest = state.publish(ClipboardPayload(kind=kind, data=body), sender)
             except ValueError as exc:
+                del self.headers["Content-Length"]  # the body is already read
                 self._send_json(400, {"error": str(exc)})
                 return
             self._send_json(
@@ -1036,6 +1248,110 @@ def make_hub_handler(state: HubState):
             )
 
     return HubHandler
+
+
+class HubServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(
+        self, address: tuple[str, int], state: HubState, tls_context: Optional[ssl.SSLContext] = None
+    ) -> None:
+        super().__init__(address, make_hub_handler(state))
+        if tls_context is not None:
+            # Handshake in the handler thread, so a silent peer cannot block accept().
+            self.socket = tls_context.wrap_socket(
+                self.socket, server_side=True, do_handshake_on_connect=False
+            )
+
+    def handle_error(self, request, client_address) -> None:
+        LOG.debug("Connection from %s failed", client_address, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# TLS: self-signed hub certificate, pinned by fingerprint on each client
+# ---------------------------------------------------------------------------
+
+def find_openssl() -> Optional[str]:
+    found = shutil.which("openssl")
+    if found or not IS_WINDOWS:
+        return found
+    git_copy = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/usr/bin/openssl.exe"
+    return str(git_copy) if git_copy.exists() else None
+
+
+def create_certificate(cert_path: Path, key_path: Path) -> None:
+    openssl = find_openssl()
+    if openssl is None:
+        raise RuntimeError(
+            "openssl was not found, and the hub needs it once to create its certificate. "
+            "On Windows, installing Git for Windows provides it."
+        )
+    cert_path.parent.mkdir(parents=True, exist_ok=True)
+    write_private_text(key_path, "")  # openssl then writes into a file only we can read
+    with tempfile.TemporaryDirectory() as tmp:
+        openssl_cfg = Path(tmp) / "req.cnf"
+        openssl_cfg.write_text(
+            "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=clipimg\n", encoding="ascii"
+        )
+        subprocess.run(
+            [
+                openssl, "req", "-x509", "-newkey", "rsa:3072", "-sha256", "-nodes",
+                "-days", str(CERT_VALID_DAYS), "-config", str(openssl_cfg),
+                "-keyout", str(key_path), "-out", str(cert_path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+
+
+def certificate_fingerprint(cert_path: Path) -> str:
+    return sha256_hex(ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="ascii")))
+
+
+def server_tls_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert_path, key_path)
+    return context
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS that trusts exactly one certificate, checked before any request is sent."""
+
+    def __init__(self, *args, fingerprint: str, **kwargs) -> None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.check_hostname = False  # identity is the pinned certificate, checked in connect()
+        context.verify_mode = ssl.CERT_NONE
+        super().__init__(*args, context=context, **kwargs)
+        self._fingerprint = fingerprint
+
+    def connect(self) -> None:
+        super().connect()
+        actual = sha256_hex(self.sock.getpeercert(binary_form=True))
+        if not hmac.compare_digest(actual, self._fingerprint):
+            self.close()
+            raise ssl.SSLError("hub certificate does not match the pinned fingerprint")
+
+
+class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, fingerprint: str) -> None:
+        super().__init__()
+        self._fingerprint = fingerprint
+
+    def https_open(self, req):
+        return self.do_open(PinnedHTTPSConnection, req, fingerprint=self._fingerprint)
+
+
+def build_hub_opener(hub_url: str, fingerprint: str) -> urllib.request.OpenerDirector:
+    """Opener for hub requests: never via a proxy, and pinned when the hub uses https."""
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+    if hub_url.startswith("https://"):
+        if not fingerprint:
+            raise ValueError("An https hub needs its certificate fingerprint")
+        handlers.append(PinnedHTTPSHandler(fingerprint))
+    return urllib.request.build_opener(*handlers)
 
 
 # ---------------------------------------------------------------------------
@@ -1055,6 +1371,7 @@ class ClipboardSyncAgent:
         local_hub: Optional[HubState] = None,
         hub_url: Optional[str] = None,
         token: str = "",
+        fingerprint: str = "",
     ) -> None:
         if local_hub is None and not hub_url:
             raise ValueError("Either local_hub or hub_url must be provided")
@@ -1066,6 +1383,7 @@ class ClipboardSyncAgent:
         self.local_hub = local_hub
         self.hub_url = hub_url.rstrip("/") if hub_url else None
         self.token = token
+        self._opener = build_hub_opener(self.hub_url, fingerprint) if self.hub_url else None
 
         self._stop = threading.Event()
         self._state_lock = threading.Lock()
@@ -1141,7 +1459,7 @@ class ClipboardSyncAgent:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with self._opener.open(req, timeout=30) as resp:
                 LOG.info(
                     "Uploaded local %s size=%d bytes hash=%s (HTTP %d)",
                     payload.kind,
@@ -1150,7 +1468,10 @@ class ClipboardSyncAgent:
                     resp.status,
                 )
         except Exception as exc:
-            LOG.warning("Upload to hub failed: %s", exc)
+            LOG.warning("Upload to hub failed, copy again to retry: %s", exc)
+            with self._state_lock:
+                if self._last_hash == digest:
+                    self._last_hash = ""
 
     def _local_watch_loop(self) -> None:
         with self._state_lock:
@@ -1201,16 +1522,19 @@ class ClipboardSyncAgent:
                 },
             )
             try:
-                with urllib.request.urlopen(req, timeout=LONG_POLL_TIMEOUT_S + 10) as resp:
+                with self._opener.open(req, timeout=LONG_POLL_TIMEOUT_S + 10) as resp:
                     backoff_s = 1.0
                     seq_hdr = resp.headers.get("X-Clip-Seq")
                     if seq_hdr and seq_hdr.isdigit():
                         self._remote_seq = int(seq_hdr)
                     if resp.status == 200:
-                        data = resp.read()
+                        data = resp.read(self.max_bytes + 1)
+                        if len(data) > self.max_bytes:
+                            LOG.warning("Skipping incoming payload larger than max_bytes")
+                            continue
                         ct = resp.headers.get("Content-Type", "image/png").split(";")[0].strip().lower()
                         kind = resp.headers.get("X-Clip-Kind") or KIND_BY_CONTENT_TYPE.get(ct, KIND_IMAGE)
-                        digest = resp.headers.get("X-Clip-Hash") or sha256_hex(data)
+                        digest = sha256_hex(data)
                         sender = resp.headers.get("X-Clip-Sender") or "hub"
                         if is_valid_payload(kind, data):
                             self._apply_incoming(
@@ -1224,7 +1548,10 @@ class ClipboardSyncAgent:
                 self._stop.wait(backoff_s)
                 backoff_s = min(backoff_s * 2.0, 15.0)
             except Exception as exc:
-                LOG.debug("Hub connection error (%s); retrying in %.1fs", exc, backoff_s)
+                # A wrong certificate needs the user; an unreachable hub is routine for a laptop.
+                reason = getattr(exc, "reason", exc)
+                level = logging.WARNING if isinstance(reason, ssl.SSLError) else logging.DEBUG
+                LOG.log(level, "Hub connection error (%s); retrying in %.1fs", exc, backoff_s)
                 self._stop.wait(backoff_s)
                 backoff_s = min(backoff_s * 2.0, 15.0)
 
@@ -1244,11 +1571,18 @@ class ClipboardSyncAgent:
 # Config & CLI
 # ---------------------------------------------------------------------------
 
-def save_config(path: Path, cfg: dict) -> None:
+def write_private_text(path: Path, text: str) -> None:
+    """Write a file that is never readable by other users, not even briefly."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     if not IS_WINDOWS:
-        os.chmod(path, 0o600)
+        os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def save_config(path: Path, cfg: dict) -> None:
+    write_private_text(path, json.dumps(cfg, indent=2) + "\n")
 
 
 def load_config(path: Path) -> dict:
@@ -1267,12 +1601,14 @@ def get_local_lan_ips() -> list[str]:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="LAN clipboard image & file sync (Windows/macOS)")
+    parser = argparse.ArgumentParser(description="LAN clipboard image & file sync (Windows/macOS/Linux)")
     parser.add_argument("--config", type=Path, default=default_config_path(), help="Config JSON path")
     parser.add_argument("--init-hub", action="store_true", help="Create hub config with a new secret token")
     parser.add_argument("--init-client", action="store_true", help="Create client config pointing to hub")
     parser.add_argument("--hub-url", type=str, help="Hub URL for --init-client (e.g. http://192.168.1.10:8765)")
     parser.add_argument("--token", type=str, help="Shared secret token")
+    parser.add_argument("--fingerprint", type=str, help="Hub certificate fingerprint for --init-client")
+    parser.add_argument("--no-tls", action="store_true", help="With --init-hub: serve unencrypted HTTP")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Hub listen port")
     parser.add_argument("--device-id", type=str, default=socket.gethostname(), help="Friendly device ID")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
@@ -1294,22 +1630,36 @@ def main(argv: Optional[list[str]] = None) -> int:
             "poll_ms": DEFAULT_POLL_MS,
             "max_bytes": DEFAULT_MAX_BYTES,
         }
+        scheme, pin_args = "http", ""
+        if not args.no_tls:
+            cert_path = args.config.parent / "hub-cert.pem"
+            key_path = args.config.parent / "hub-key.pem"
+            try:
+                create_certificate(cert_path, key_path)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                print(f"Could not create the hub certificate: {exc}", file=sys.stderr)
+                return 1
+            cfg.update(tls_cert=str(cert_path), tls_key=str(key_path))
+            scheme, pin_args = "https", f" --fingerprint {certificate_fingerprint(cert_path)}"
         save_config(args.config, cfg)
         lan_ips = get_local_lan_ips()
         host_hint = lan_ips[0] if lan_ips else socket.gethostname()
         print(f"Hub config written to: {args.config}")
         print(f"Shared token:          {token}")
         print("\nRun on each client machine:")
-        print(f"  python3 clipimg.py --init-client --hub-url http://{host_hint}:{args.port} --token {token}")
+        print(f"  python3 clipimg.py --init-client --hub-url {scheme}://{host_hint}:{args.port} --token {token}{pin_args}")
         return 0
 
     if args.init_client:
         if not args.hub_url or not args.token:
             parser.error("--init-client requires both --hub-url and --token")
+        if args.hub_url.startswith("https://") and not args.fingerprint:
+            parser.error("--init-client with an https hub also requires --fingerprint")
         cfg = {
             "mode": "client",
             "hub_url": args.hub_url.rstrip("/"),
             "token": args.token,
+            "fingerprint": args.fingerprint or "",
             "device_id": args.device_id,
             "poll_ms": DEFAULT_POLL_MS,
             "max_bytes": DEFAULT_MAX_BYTES,
@@ -1334,16 +1684,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
     inbox_dir = Path(cfg["inbox_dir"]) if cfg.get("inbox_dir") else default_inbox_dir()
 
-    clipboard = create_clipboard_backend()
-    server: Optional[ThreadingHTTPServer] = None
+    try:
+        clipboard = create_clipboard_backend()
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    server: Optional[HubServer] = None
     hub_state: Optional[HubState] = None
 
     if mode == "hub":
         host = cfg.get("host", "0.0.0.0")
         port = int(cfg.get("port", DEFAULT_PORT))
         hub_state = HubState(token=token, max_bytes=max_bytes)
-        server = ThreadingHTTPServer((host, port), make_hub_handler(hub_state))
-        server.daemon_threads = True
+        tls_context = None
+        if cfg.get("tls_cert"):
+            tls_context = server_tls_context(Path(cfg["tls_cert"]), Path(cfg["tls_key"]))
+        else:
+            LOG.warning("Serving unencrypted HTTP; run --init-hub again to switch to TLS")
+        server = HubServer((host, port), hub_state, tls_context)
         server_thread = threading.Thread(target=server.serve_forever, name="http-hub", daemon=True)
         server_thread.start()
         LOG.info("clipimg hub listening on %s:%d (device=%s)", host, port, device_id)
@@ -1359,6 +1717,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     elif mode == "client":
         hub_url = cfg["hub_url"]
         LOG.info("clipimg client connecting to %s (device=%s)", hub_url, device_id)
+        if not hub_url.startswith("https://"):
+            LOG.warning("Unencrypted hub: the token and clipboard are readable on every network you join")
         agent = ClipboardSyncAgent(
             clipboard=clipboard,
             device_id=device_id,
@@ -1367,6 +1727,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             inbox_dir=inbox_dir,
             hub_url=hub_url,
             token=token,
+            fingerprint=cfg.get("fingerprint", ""),
         )
     else:
         print(f"Unknown mode in {args.config}: {mode!r}", file=sys.stderr)

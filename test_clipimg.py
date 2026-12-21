@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
+import json
 import os
 import platform
+import socket
 import subprocess
 import tempfile
 import threading
@@ -418,6 +421,130 @@ class TestHostileOrRestartedHub(unittest.TestCase):
             zf.writestr("a\n/etc/passwd", "x")
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             clipimg.extract_zip_to_inbox(buf.getvalue(), Path(tmp), "1_a")
+
+
+@unittest.skipUnless(clipimg.find_openssl(), "needs openssl to create a certificate")
+class TestPinnedTls(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls._tmp.name)
+        cls.cert, cls.key = cls.dir / "hub-cert.pem", cls.dir / "hub-key.pem"
+        clipimg.create_certificate(cls.cert, cls.key)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def setUp(self) -> None:
+        self.hub = clipimg.HubState(token="t")
+        context = clipimg.server_tls_context(self.cert, self.key)
+        self.server = clipimg.HubServer(("127.0.0.1", 0), self.hub, context)
+        self.url = f"https://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.hub.close()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _push(self, fingerprint: str) -> None:
+        agent = clipimg.ClipboardSyncAgent(
+            clipboard=FakeClipboard(), device_id="c", inbox_dir=self.dir / "inbox",
+            hub_url=self.url, token="t", fingerprint=fingerprint,
+        )
+        agent._push_outgoing(clipimg.ClipboardPayload(clipimg.KIND_IMAGE, PNG_1X1_RED))
+
+    def test_matching_fingerprint_syncs(self) -> None:
+        self._push(clipimg.certificate_fingerprint(self.cert))
+        self.assertEqual(self.hub.wait_for_update(0, "other", timeout_s=0.1)[1].data, PNG_1X1_RED)
+
+    def test_other_certificate_is_refused_before_the_token_is_sent(self) -> None:
+        with unittest.mock.patch.object(self.hub, "verify_token") as verify:
+            self._push("0" * 64)
+        verify.assert_not_called()
+
+    def test_https_without_fingerprint_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            self._push("")
+
+    def test_silent_connection_does_not_block_other_clients(self) -> None:
+        with socket.create_connection(self.server.server_address):
+            self._push(clipimg.certificate_fingerprint(self.cert))
+        self.assertEqual(self.hub.wait_for_update(0, "other", timeout_s=0.1)[0], 1)
+
+    @unittest.skipIf(platform.system() == "Windows", "POSIX permissions")
+    def test_private_key_is_readable_only_by_its_owner(self) -> None:
+        self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
+
+    def test_printed_client_command_matches_the_hub(self) -> None:
+        hub_cfg, client_cfg = self.dir / "h" / "config.json", self.dir / "c" / "config.json"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(clipimg.main(["--config", str(hub_cfg), "--init-hub"]), 0)
+            command = next(line for line in out.getvalue().splitlines() if "--init-client" in line)
+            self.assertEqual(clipimg.main(["--config", str(client_cfg), *command.split()[2:]]), 0)
+        hub = json.loads(hub_cfg.read_text(encoding="utf-8"))
+        client = json.loads(client_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(client["token"], hub["token"])
+        self.assertTrue(client["hub_url"].startswith("https://"))
+        self.assertEqual(client["fingerprint"], clipimg.certificate_fingerprint(Path(hub["tls_cert"])))
+
+
+class TestFileUris(unittest.TestCase):
+    def test_parses_both_linux_file_clipboard_formats(self) -> None:
+        expected = [Path("/home/u/a b.txt"), Path("/home/u/caf\u00e9.png")]
+        uris = "file:///home/u/a%20b.txt", "file://localhost/home/u/caf%C3%A9.png"
+        self.assertEqual(clipimg.parse_file_uris("\r\n".join(uris) + "\r\n"), expected)
+        self.assertEqual(clipimg.parse_file_uris("copy\n" + "\n".join(uris)), expected)
+
+    def test_ignores_web_links_and_remote_hosts(self) -> None:
+        self.assertEqual(clipimg.parse_file_uris("https://x.test/a.png\nfile://nas/share/a.png\n#c"), [])
+
+
+@unittest.skipUnless(
+    platform.system() == "Linux" and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
+    "needs a Linux desktop session",
+)
+class TestLinuxBackend(unittest.TestCase):
+    """Round trips through the real clipboard. Replaces whatever is on it."""
+
+    def setUp(self) -> None:
+        self.backend = clipimg.create_clipboard_backend()
+        self.addCleanup(self.backend.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _wait_for_change(self, since: int) -> None:
+        deadline = time.monotonic() + 3
+        while self.backend.get_sequence_number() == since:
+            self.assertLess(time.monotonic(), deadline, "clipboard change was not noticed")
+            time.sleep(0.02)
+
+    def test_image_round_trip_is_noticed_every_time(self) -> None:
+        for png in (PNG_1X1_RED, PNG_1X1_BLUE):
+            before = self.backend.get_sequence_number()
+            self.assertTrue(self.backend.write_png(png))
+            self._wait_for_change(before)
+            payload = self.backend.read_payload(self.root / "inbox", 1024)
+            self.assertEqual(payload, clipimg.ClipboardPayload(clipimg.KIND_IMAGE, png))
+
+    def test_file_round_trip_in_each_desktop_format(self) -> None:
+        source = self.root / "a b \u00e9.txt"
+        source.write_text("hello", encoding="utf-8")
+        for desktop in ("ubuntu:GNOME", "KDE"):
+            with self.subTest(desktop), unittest.mock.patch.dict(os.environ, XDG_CURRENT_DESKTOP=desktop):
+                self.assertTrue(self.backend.write_files([source]))
+                payload = self.backend.read_payload(self.root / "inbox", 1024)
+                with zipfile.ZipFile(io.BytesIO(payload.data)) as zf:
+                    self.assertEqual({n: zf.read(n) for n in zf.namelist()}, {source.name: b"hello"})
+
+    def test_files_received_into_the_inbox_are_not_sent_back(self) -> None:
+        received = self.root / "a.txt"
+        received.write_text("x", encoding="utf-8")
+        self.assertTrue(self.backend.write_files([received]))
+        self.assertIsNone(self.backend.read_payload(self.root, 1024))
 
 
 @unittest.skipUnless(platform.system() == "Windows", "Windows-only backend checks")
