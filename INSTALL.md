@@ -1,6 +1,6 @@
 # Installing ClipCarry
 
-Pick the machine that is on most often as the hub. If you use Deskflow, its host is a good choice.
+Pick the machine that is on most often as the hub. If you use Deskflow, its host is a good choice. Turn off Deskflow's own clipboard sharing.
 
 ## Hub
 
@@ -19,7 +19,7 @@ The printed command contains the hub's current IP address. If your router may ch
    - X11, or GNOME on either X11 or Wayland: `xclip` and `libxfixes3`
    - KDE, Sway, Hyprland and other wlroots desktops on Wayland: `wl-clipboard`
 2. Run the `--init-client` command the hub printed.
-3. Run `python3 clipcarry.py`, then copy an image on one machine and paste it on another.
+3. Run `python3 clipcarry.py`, then copy something on one machine and paste it on another.
 
 ## Start at login
 
@@ -71,5 +71,5 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.clipcarry.plis
 ## If something doesn't sync
 
 - Run `python clipcarry.py --verbose` in a terminal and copy something.
-- **Images work but files copied on a Mac don't:** macOS may be blocking Python from reading Desktop, Documents or Downloads. The log then says `Operation not permitted`. Allow Python under System Settings > Privacy & Security > Files and Folders, or Full Disk Access.
+- **Text and images work but files copied on a Mac don't:** macOS may be blocking Python from reading Desktop, Documents or Downloads. The log then says `Operation not permitted`. Allow Python under System Settings > Privacy & Security > Files and Folders, or Full Disk Access.
 - **`hub certificate does not match`:** the hub was set up again. Run its newly printed `--init-client` command on this machine.

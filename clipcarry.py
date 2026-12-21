@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-clipcarry.py - LAN clipboard image & file sync for Windows, macOS and Linux.
+clipcarry.py - LAN clipboard sync for Windows, macOS and Linux.
 
-Designed to run alongside Deskflow: ignores plain text so Deskflow keeps handling
-mouse, keyboard, and text, while syncing clipboard images (lossless PNG) and
-copied files/folders (ZIP bundle extracted into a local inbox and placed on the
-OS file-drop clipboard) across all connected machines via a hub-and-spoke LAN model.
+Syncs plain text, clipboard images (lossless PNG) and copied files/folders (ZIP
+bundle extracted into a local inbox and placed on the OS file clipboard) across
+all connected machines via a hub-and-spoke LAN model.
 
 Usage:
-  # Initialize and run hub on the Deskflow host machine:
+  # Initialize and run hub on one machine:
   python clipcarry.py --init-hub
   python clipcarry.py
 
@@ -20,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import ctypes.util
 import hashlib
@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import platform
+import re
 import secrets
 import shutil
 import socket
@@ -46,15 +47,19 @@ import zipfile
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, Union
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06")
 
+KIND_TEXT = "text"
 KIND_IMAGE = "image"
 KIND_FILES = "files"
 
+ALL_KINDS = (KIND_TEXT, KIND_IMAGE, KIND_FILES)
+
 CONTENT_TYPE_BY_KIND = {
+    KIND_TEXT: "text/plain",
     KIND_IMAGE: "image/png",
     KIND_FILES: "application/zip",
 }
@@ -78,7 +83,7 @@ LOG = logging.getLogger("clipcarry")
 
 @dataclass(frozen=True)
 class ClipboardPayload:
-    kind: str  # KIND_IMAGE or KIND_FILES
+    kind: str  # one of ALL_KINDS
     data: bytes
 
 
@@ -102,7 +107,21 @@ def is_valid_zip(data: bytes) -> bool:
     return len(data) >= 4 and data[:4] in ZIP_MAGICS
 
 
+def is_valid_text(data: bytes) -> bool:
+    try:
+        return bool(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        return False
+
+
+def normalize_text(text: str) -> str:
+    """One form on every OS, so text read back after a paste hashes the same as when it was sent."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "")
+
+
 def is_valid_payload(kind: str, data: bytes) -> bool:
+    if kind == KIND_TEXT:
+        return is_valid_text(data)
     if kind == KIND_IMAGE:
         return is_valid_png(data)
     if kind == KIND_FILES:
@@ -299,8 +318,28 @@ def _paths_inside_dir(paths: list[Path], parent: Path) -> bool:
 # OS Clipboard Backends
 # ---------------------------------------------------------------------------
 
+# What a backend read: encoded text, PNG bytes, or the paths of copied files.
+ClipboardContent = tuple[str, Union[bytes, list[Path]]]
+
+URL_ONLY = re.compile(r"\s*[a-z][a-z0-9+.-]*://\S+\s*", re.IGNORECASE)
+
+
+def choose_text_or_image(
+    text: str, read_image: Callable[[], Optional[bytes]]
+) -> Optional[ClipboardContent]:
+    """
+    Spreadsheets add a picture to copied cells, where the text is wanted. Browsers add
+    the address to a copied image, where the image is.
+    """
+    if not text or URL_ONLY.fullmatch(text):
+        image = read_image()
+        if image is not None:
+            return KIND_IMAGE, image
+    return (KIND_TEXT, text.encode("utf-8", errors="replace")) if text else None
+
+
 class ClipboardBackend:
-    """Platform-specific clipboard image and file reader/writer."""
+    """Platform-specific clipboard reader/writer."""
 
     def get_sequence_number(self) -> int:
         raise NotImplementedError
@@ -308,7 +347,24 @@ class ClipboardBackend:
     def has_syncable_content(self) -> bool:
         raise NotImplementedError
 
-    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
+    def read_content(self) -> Optional[ClipboardContent]:
+        """The current copy, or None if it is unsupported or its app marked it private."""
+        raise NotImplementedError
+
+    def read_payload(
+        self, inbox_dir: Path, max_bytes: int, kinds: tuple[str, ...] = ALL_KINDS
+    ) -> Optional[ClipboardPayload]:
+        content = self.read_content()
+        if content is None or content[0] not in kinds:
+            return None
+        kind, data = content
+        if kind == KIND_FILES:
+            data = None if _paths_inside_dir(data, inbox_dir) else pack_files_to_zip(data, max_bytes)
+        elif kind == KIND_TEXT:
+            data = normalize_text(data.decode("utf-8")).encode("utf-8")
+        return ClipboardPayload(kind=kind, data=data) if data else None
+
+    def write_text(self, text: str) -> bool:
         raise NotImplementedError
 
     def write_png(self, png_bytes: bytes) -> bool:
@@ -324,9 +380,17 @@ class ClipboardBackend:
 class WindowsClipboard(ClipboardBackend):
     """
     Uses Win32 user32 via ctypes for 0%-CPU change detection and format checks.
-    Only invokes PowerShell (.NET System.Windows.Forms.Clipboard) when an image
-    or file drop list is actually copied or received.
+    Text goes through Win32 directly. PowerShell (.NET System.Windows.Forms.Clipboard)
+    is only invoked when an image or file drop list is actually copied or received.
     """
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 2
+    HWND_MESSAGE = -3
+    # Set by password managers and private browsing windows. The first excludes a copy
+    # by being present, the others by holding zero.
+    EXCLUDE_FORMAT = "ExcludeClipboardContentFromMonitorProcessing"
+    PERMISSION_FORMATS = ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")
 
     CF_BITMAP = 2
     CF_DIB = 8
@@ -413,13 +477,37 @@ try {
 """
 
     def __init__(self) -> None:
-        self._user32 = ctypes.windll.user32
-        self._user32.GetClipboardSequenceNumber.restype = ctypes.c_uint32
-        self._user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
-        self._user32.IsClipboardFormatAvailable.restype = ctypes.c_int
-        self._user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
-        self._user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ptr, uint = ctypes.c_void_p, ctypes.c_uint
+        signatures = [
+            (self._user32.GetClipboardSequenceNumber, [], ctypes.c_uint32),
+            (self._user32.IsClipboardFormatAvailable, [uint], ctypes.c_int),
+            (self._user32.RegisterClipboardFormatW, [ctypes.c_wchar_p], uint),
+            (self._user32.OpenClipboard, [ptr], ctypes.c_int),
+            (self._user32.CloseClipboard, [], ctypes.c_int),
+            (self._user32.EmptyClipboard, [], ctypes.c_int),
+            (self._user32.GetClipboardData, [uint], ptr),
+            (self._user32.SetClipboardData, [uint, ptr], ptr),
+            (
+                self._user32.CreateWindowExW,
+                [uint, ctypes.c_wchar_p, ctypes.c_wchar_p, uint] + [ctypes.c_int] * 4 + [ptr] * 4,
+                ptr,
+            ),
+            (self._user32.DestroyWindow, [ptr], ctypes.c_int),
+            (self._kernel32.GlobalAlloc, [uint, ctypes.c_size_t], ptr),
+            (self._kernel32.GlobalFree, [ptr], ptr),
+            (self._kernel32.GlobalLock, [ptr], ptr),
+            (self._kernel32.GlobalUnlock, [ptr], ctypes.c_int),
+            (self._kernel32.GlobalSize, [ptr], ctypes.c_size_t),
+        ]
+        for function, argtypes, restype in signatures:
+            function.argtypes, function.restype = argtypes, restype
         self._cf_png = self._user32.RegisterClipboardFormatW("PNG")
+        self._cf_exclude = self._user32.RegisterClipboardFormatW(self.EXCLUDE_FORMAT)
+        self._cf_permissions = [
+            self._user32.RegisterClipboardFormatW(name) for name in self.PERMISSION_FORMATS
+        ]
 
     def get_sequence_number(self) -> int:
         return int(self._user32.GetClipboardSequenceNumber())
@@ -434,7 +522,73 @@ try {
         return False
 
     def has_syncable_content(self) -> bool:
-        return self.has_files() or self.has_image()
+        return self.has_files() or self.has_image() or self._has_format(self.CF_UNICODETEXT)
+
+    def _has_format(self, fmt: int) -> bool:
+        return bool(self._user32.IsClipboardFormatAvailable(fmt))
+
+    @contextlib.contextmanager
+    def _open_clipboard(self, owner: Optional[int] = None):
+        for _ in range(25):
+            if self._user32.OpenClipboard(owner):
+                break
+            time.sleep(0.02)  # another program has it open
+        else:
+            raise OSError("the clipboard is in use by another program")
+        try:
+            yield
+        finally:
+            self._user32.CloseClipboard()
+
+    def _get_bytes(self, fmt: int) -> bytes:
+        """Read one format; the clipboard must be open."""
+        handle = self._user32.GetClipboardData(fmt)
+        address = self._kernel32.GlobalLock(handle) if handle else None
+        if not address:
+            return b""
+        try:
+            return ctypes.string_at(address, self._kernel32.GlobalSize(handle))
+        finally:
+            self._kernel32.GlobalUnlock(handle)
+
+    def _is_private(self) -> bool:
+        if self._has_format(self._cf_exclude):
+            return True
+        permissions = [fmt for fmt in self._cf_permissions if self._has_format(fmt)]
+        if not permissions:
+            return False
+        with self._open_clipboard():
+            return any(self._get_bytes(fmt)[:4] == bytes(4) for fmt in permissions)
+
+    def _read_text(self) -> str:
+        if not self._has_format(self.CF_UNICODETEXT):
+            return ""
+        with self._open_clipboard():
+            raw = self._get_bytes(self.CF_UNICODETEXT)
+        return raw.decode("utf-16-le", errors="replace").split("\0", 1)[0]
+
+    def write_text(self, text: str) -> bool:
+        data = (text.replace("\n", "\r\n") + "\0").encode("utf-16-le", errors="replace")
+        # SetClipboardData needs the clipboard to be owned by a window.
+        window = self._user32.CreateWindowExW(
+            0, "STATIC", None, 0, 0, 0, 0, 0, self.HWND_MESSAGE, None, None, None
+        )
+        handle = self._kernel32.GlobalAlloc(self.GMEM_MOVEABLE, len(data))
+        try:
+            ctypes.memmove(self._kernel32.GlobalLock(handle), data, len(data))
+            self._kernel32.GlobalUnlock(handle)
+            with self._open_clipboard(window):
+                self._user32.EmptyClipboard()
+                if self._user32.SetClipboardData(self.CF_UNICODETEXT, handle):
+                    handle = None  # Windows owns the memory now
+            return handle is None
+        except OSError as exc:
+            LOG.warning("Windows clipboard text write failed: %s", exc)
+            return False
+        finally:
+            if handle:
+                self._kernel32.GlobalFree(handle)
+            self._user32.DestroyWindow(window)
 
     def _run_ps(self, script_body: str, arg_path: str) -> subprocess.CompletedProcess:
         with tempfile.NamedTemporaryFile(
@@ -502,22 +656,16 @@ try {
             except OSError:
                 pass
 
-    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
+    def read_content(self) -> Optional[ClipboardContent]:
+        if self._is_private():
+            return None
         # Check files first so copying an image file in Explorer syncs as a named file
         if self.has_files():
             paths = self._read_file_paths()
-            if paths:
-                if _paths_inside_dir(paths, inbox_dir):
-                    return None
-                zip_bytes = pack_files_to_zip(paths, max_bytes=max_bytes)
-                if zip_bytes is not None:
-                    return ClipboardPayload(kind=KIND_FILES, data=zip_bytes)
-            return None
-        if self.has_image():
-            png = self._read_png()
-            if png is not None:
-                return ClipboardPayload(kind=KIND_IMAGE, data=png)
-        return None
+            return (KIND_FILES, paths) if paths else None
+        return choose_text_or_image(
+            self._read_text(), lambda: self._read_png() if self.has_image() else None
+        )
 
     def write_png(self, png_bytes: bytes) -> bool:
         if not is_valid_png(png_bytes):
@@ -601,12 +749,20 @@ ObjC.import('AppKit');
 String($.NSPasteboard.generalPasteboard.changeCount);
 """
 
+    # Prints the kinds found: "files", or "text" and "image" in either combination.
     _READ_JXA = r"""
 ObjC.import('AppKit');
 ObjC.import('Foundation');
 function run(argv) {
-    var outPath = argv[0];
+    var dataPath = argv[0], textPath = argv[1];
     var pb = $.NSPasteboard.generalPasteboard;
+
+    // Password managers mark what they copy: https://nspasteboard.org
+    var types = ObjC.deepUnwrap(pb.types) || [];
+    if (types.indexOf('org.nspasteboard.ConcealedType') >= 0 ||
+        types.indexOf('org.nspasteboard.TransientType') >= 0) {
+        return "";
+    }
 
     // 1) Check file URLs first so copying a file in Finder preserves its filename
     var items = pb.pasteboardItems;
@@ -628,29 +784,48 @@ function run(argv) {
         }
         if (filePaths.length > 0) {
             var content = $(filePaths.join("\n") + "\n").dataUsingEncoding($.NSUTF8StringEncoding);
-            content.writeToFileAtomically(outPath, true);
+            content.writeToFileAtomically(dataPath, true);
             return "files";
         }
     }
 
-    // 2) Otherwise check image formats (PNG first, then TIFF -> PNG)
-    var pngData = pb.dataForType($.NSPasteboardTypePNG);
-    if (!pngData.isNil()) {
-        pngData.writeToFileAtomically(outPath, true);
-        return "image";
+    var kinds = [];
+    var text = pb.stringForType($.NSPasteboardTypeString);
+    if (!text.isNil() && text.length > 0) {
+        text.dataUsingEncoding($.NSUTF8StringEncoding).writeToFileAtomically(textPath, true);
+        kinds.push("text");
     }
-    var tiffData = pb.dataForType($.NSPasteboardTypeTIFF);
-    if (!tiffData.isNil()) {
-        var rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
-        if (!rep.isNil()) {
-            var converted = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
-            if (!converted.isNil()) {
-                converted.writeToFileAtomically(outPath, true);
-                return "image";
+
+    // 2) Image formats (PNG first, then TIFF -> PNG)
+    var png = pb.dataForType($.NSPasteboardTypePNG);
+    if (png.isNil()) {
+        var tiffData = pb.dataForType($.NSPasteboardTypeTIFF);
+        if (!tiffData.isNil()) {
+            var rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
+            if (!rep.isNil()) {
+                png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
             }
         }
     }
-    return "none";
+    if (!png.isNil()) {
+        png.writeToFileAtomically(dataPath, true);
+        kinds.push("image");
+    }
+    return kinds.join(" ");
+}
+"""
+
+    _WRITE_TEXT_JXA = r"""
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+function run(argv) {
+    var str = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+    if (str.isNil()) {
+        return "err";
+    }
+    var pb = $.NSPasteboard.generalPasteboard;
+    pb.clearContents;
+    return pb.setStringForType(str, $.NSPasteboardTypeString) ? "ok" : "err";
 }
 """
 
@@ -764,7 +939,7 @@ function run(argv) {
     def has_syncable_content(self) -> bool:
         return True  # Checked atomically inside read_payload to avoid double osascript spawn
 
-    def _run_jxa_file(self, script_body: str, arg_path: str) -> subprocess.CompletedProcess:
+    def _run_jxa_file(self, script_body: str, *args: str) -> subprocess.CompletedProcess:
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".js", delete=False, encoding="utf-8"
         ) as script_file:
@@ -772,7 +947,7 @@ function run(argv) {
             script_path = script_file.name
         try:
             return subprocess.run(
-                ["osascript", "-l", "JavaScript", script_path, arg_path],
+                ["osascript", "-l", "JavaScript", script_path, *args],
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -783,79 +958,50 @@ function run(argv) {
             except OSError:
                 pass
 
-    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
-        fd, tmp_path = tempfile.mkstemp(suffix=".tmp", prefix="clipcarry_r_")
-        os.close(fd)
-        try:
-            res = self._run_jxa_file(self._READ_JXA, tmp_path)
-            if res.returncode != 0:
-                return None
-            kind = res.stdout.strip()
-            if kind == KIND_FILES:
-                raw = Path(tmp_path).read_text(encoding="utf-8")
-                paths = [Path(line.strip()) for line in raw.splitlines() if line.strip()]
-                if not paths or _paths_inside_dir(paths, inbox_dir):
-                    return None
-                zip_bytes = pack_files_to_zip(paths, max_bytes=max_bytes)
-                return ClipboardPayload(kind=KIND_FILES, data=zip_bytes) if zip_bytes else None
-            if kind == KIND_IMAGE:
-                data = Path(tmp_path).read_bytes()
-                return ClipboardPayload(kind=KIND_IMAGE, data=data) if is_valid_png(data) else None
-            return None
-        except Exception as exc:
-            LOG.warning("macOS clipboard read failed: %s", exc)
-            return None
-        finally:
+    def read_content(self) -> Optional[ClipboardContent]:
+        with tempfile.TemporaryDirectory(prefix="clipcarry_") as tmp:
+            data_path, text_path = Path(tmp) / "data", Path(tmp) / "text"
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+                res = self._run_jxa_file(self._READ_JXA, str(data_path), str(text_path))
+                if res.returncode != 0:
+                    LOG.warning("macOS clipboard read failed: %s", res.stderr.strip())
+                    return None
+                kinds = res.stdout.split()
+                if KIND_FILES in kinds:
+                    raw = data_path.read_text(encoding="utf-8")
+                    return KIND_FILES, [Path(line) for line in raw.splitlines() if line]
+                text = text_path.read_bytes().decode("utf-8") if KIND_TEXT in kinds else ""
+                return choose_text_or_image(
+                    text, lambda: data_path.read_bytes() if KIND_IMAGE in kinds else None
+                )
+            except Exception as exc:
+                LOG.warning("macOS clipboard read failed: %s", exc)
+                return None
+
+    def write_text(self, text: str) -> bool:
+        return self._write_from_file(self._WRITE_TEXT_JXA, text.encode("utf-8"))
 
     def write_png(self, png_bytes: bytes) -> bool:
-        if not is_valid_png(png_bytes):
-            return False
-        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="clipcarry_wi_")
-        os.close(fd)
-        try:
-            Path(tmp_path).write_bytes(png_bytes)
-            res = self._run_jxa_file(self._WRITE_IMAGE_JXA, tmp_path)
-            if res.returncode != 0 or res.stdout.strip() != "ok":
-                LOG.warning("macOS clipboard image write failed: %s", res.stderr.strip())
-                return False
-            self._refresh_seq_sync()
-            return True
-        except Exception as exc:
-            LOG.warning("macOS clipboard image write error: %s", exc)
-            return False
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        return is_valid_png(png_bytes) and self._write_from_file(self._WRITE_IMAGE_JXA, png_bytes)
 
     def write_files(self, paths: list[Path]) -> bool:
-        if not paths:
-            return False
-        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="clipcarry_wf_")
-        os.close(fd)
-        try:
-            Path(tmp_path).write_text(
-                "\n".join(str(p.resolve()) for p in paths) + "\n", encoding="utf-8"
-            )
-            res = self._run_jxa_file(self._WRITE_FILES_JXA, tmp_path)
-            if res.returncode != 0 or res.stdout.strip() != "ok":
-                LOG.warning("macOS clipboard file write failed: %s", res.stderr.strip())
-                return False
-            self._refresh_seq_sync()
-            return True
-        except Exception as exc:
-            LOG.warning("macOS clipboard file write error: %s", exc)
-            return False
-        finally:
+        listing = "".join(f"{p.resolve()}\n" for p in paths)
+        return bool(paths) and self._write_from_file(self._WRITE_FILES_JXA, listing.encode("utf-8"))
+
+    def _write_from_file(self, script: str, data: bytes) -> bool:
+        with tempfile.TemporaryDirectory(prefix="clipcarry_") as tmp:
+            path = Path(tmp) / "data"
+            path.write_bytes(data)
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+                res = self._run_jxa_file(script, str(path))
+            except (OSError, subprocess.SubprocessError) as exc:
+                LOG.warning("macOS clipboard write failed: %s", exc)
+                return False
+        if res.returncode != 0 or res.stdout.strip() != "ok":
+            LOG.warning("macOS clipboard write failed: %s", res.stderr.strip())
+            return False
+        self._refresh_seq_sync()
+        return True
 
 
 def parse_file_uris(text: str) -> list[Path]:
@@ -879,6 +1025,8 @@ class LinuxClipboard(ClipboardBackend):
     URI_LIST = "text/uri-list"
     GNOME_FILES = "x-special/gnome-copied-files"
     GNOME_FILES_DESKTOPS = {"GNOME", "UNITY", "X-CINNAMON", "MATE", "XFCE", "PANTHEON", "BUDGIE"}
+    TEXT_FORMATS = ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain")
+    PRIVATE_FORMAT = "x-kde-passwordManagerHint"
     XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK = 1
 
     def __init__(self) -> None:
@@ -976,7 +1124,7 @@ class LinuxClipboard(ClipboardBackend):
             return self._changes
 
     def has_syncable_content(self) -> bool:
-        return True  # read_payload lists the formats itself
+        return True  # read_content lists the formats itself
 
     def _get(self, mime: str) -> bytes:
         cmd = (
@@ -1009,22 +1157,30 @@ class LinuxClipboard(ClipboardBackend):
             LOG.warning("%s failed to set the clipboard (rc=%d)", cmd[0], res.returncode)
         return res.returncode == 0
 
-    def read_payload(self, inbox_dir: Path, max_bytes: int) -> Optional[ClipboardPayload]:
+    def read_content(self) -> Optional[ClipboardContent]:
         formats = self._formats()
+        if self.PRIVATE_FORMAT in formats:
+            return None
         for mime in (self.GNOME_FILES, self.URI_LIST):
-            if mime not in formats:
-                continue
-            paths = parse_file_uris(self._get(mime).decode("utf-8", errors="replace"))
+            paths = parse_file_uris(self._get_text(mime)) if mime in formats else []
             if paths:
-                if _paths_inside_dir(paths, inbox_dir):
-                    return None
-                zip_bytes = pack_files_to_zip(paths, max_bytes=max_bytes)
-                return ClipboardPayload(kind=KIND_FILES, data=zip_bytes) if zip_bytes else None
-        if "image/png" in formats:
-            data = self._get("image/png")
-            if is_valid_png(data):
-                return ClipboardPayload(kind=KIND_IMAGE, data=data)
-        return None
+                return KIND_FILES, paths
+        text_format = next((mime for mime in self.TEXT_FORMATS if mime in formats), None)
+        return choose_text_or_image(
+            self._get_text(text_format) if text_format else "",
+            lambda: self._get_png() if "image/png" in formats else None,
+        )
+
+    def _get_text(self, mime: str) -> str:
+        return self._get(mime).decode("utf-8", errors="replace")
+
+    def _get_png(self) -> Optional[bytes]:
+        data = self._get("image/png")
+        return data if is_valid_png(data) else None
+
+    def write_text(self, text: str) -> bool:
+        # wl-copy also offers the X11 names for text; xclip offers exactly the one given.
+        return self._set("text/plain" if self._wayland else "UTF8_STRING", text.encode("utf-8"))
 
     def write_png(self, png_bytes: bytes) -> bool:
         return is_valid_png(png_bytes) and self._set("image/png", png_bytes)
@@ -1054,7 +1210,7 @@ def create_clipboard_backend() -> ClipboardBackend:
 # ---------------------------------------------------------------------------
 
 class HubState:
-    """Thread-safe in-memory store for the latest synced clipboard payload (image or files)."""
+    """Thread-safe in-memory store for the latest synced clipboard payload."""
 
     def __init__(self, token: str, max_bytes: int = DEFAULT_MAX_BYTES) -> None:
         self.token = token
@@ -1069,16 +1225,18 @@ class HubState:
     def verify_token(self, provided: str) -> bool:
         return bool(provided) and hmac.compare_digest(provided.encode(), self.token.encode())
 
-    def publish(self, payload: ClipboardPayload, sender: str) -> tuple[bool, int, str]:
-        """Store a new payload. Returns (changed, seq, sha256)."""
+    def publish(self, payload: ClipboardPayload, sender: str) -> tuple[int, str]:
+        """
+        Store a payload and return (seq, sha256). Copying the same thing again counts as
+        new: another machine may have copied something unsynced since. Machines that still
+        hold it ignore it by hash.
+        """
         if len(payload.data) > self.max_bytes:
             raise ValueError(f"Payload exceeds max_bytes ({self.max_bytes})")
         if not is_valid_payload(payload.kind, payload.data):
             raise ValueError(f"Invalid payload for kind={payload.kind!r}")
         digest = sha256_hex(payload.data)
         with self._cond:
-            if digest == self._hash:
-                return False, self._seq, self._hash
             self._seq += 1
             self._hash = digest
             self._payload = payload
@@ -1092,7 +1250,7 @@ class HubState:
                 len(payload.data),
                 digest[:12],
             )
-            return True, self._seq, self._hash
+            return self._seq, self._hash
 
     def wait_for_update(
         self, since_seq: int, requester: str, timeout_s: float = LONG_POLL_TIMEOUT_S
@@ -1232,7 +1390,7 @@ def make_hub_handler(state: HubState):
             body = self.rfile.read(length)
             sender = self.headers.get("X-Device-Id", "unknown")
             try:
-                changed, seq, digest = state.publish(ClipboardPayload(kind=kind, data=body), sender)
+                seq, digest = state.publish(ClipboardPayload(kind=kind, data=body), sender)
             except ValueError as exc:
                 del self.headers["Content-Length"]  # the body is already read
                 self._send_json(400, {"error": str(exc)})
@@ -1240,7 +1398,7 @@ def make_hub_handler(state: HubState):
             self._send_json(
                 200,
                 {
-                    "status": "ok" if changed else "duplicate",
+                    "status": "ok",
                     "kind": kind,
                     "seq": seq,
                     "hash": digest,
@@ -1359,7 +1517,7 @@ def build_hub_opener(hub_url: str, fingerprint: str) -> urllib.request.OpenerDir
 # ---------------------------------------------------------------------------
 
 class ClipboardSyncAgent:
-    """Watches the local OS clipboard for images/files and syncs them with the hub."""
+    """Watches the local OS clipboard and syncs it with the hub."""
 
     def __init__(
         self,
@@ -1372,6 +1530,8 @@ class ClipboardSyncAgent:
         hub_url: Optional[str] = None,
         token: str = "",
         fingerprint: str = "",
+        send: tuple[str, ...] = ALL_KINDS,
+        receive: tuple[str, ...] = ALL_KINDS,
     ) -> None:
         if local_hub is None and not hub_url:
             raise ValueError("Either local_hub or hub_url must be provided")
@@ -1383,21 +1543,29 @@ class ClipboardSyncAgent:
         self.local_hub = local_hub
         self.hub_url = hub_url.rstrip("/") if hub_url else None
         self.token = token
+        self.send = send
+        self.receive = receive
         self._opener = build_hub_opener(self.hub_url, fingerprint) if self.hub_url else None
 
         self._stop = threading.Event()
         self._state_lock = threading.Lock()
         self._last_seq = -1
         self._last_hash = ""
+        self._last_was_received = False
         self._remote_seq = 0
 
     def _apply_incoming(
         self, payload: ClipboardPayload, seq: int, digest: str, sender: str
     ) -> None:
+        if payload.kind not in self.receive:
+            LOG.info("Ignoring incoming %s: this machine does not receive it", payload.kind)
+            return
         with self._state_lock:
             if digest == self._last_hash:
                 return
             ok = False
+            if payload.kind == KIND_TEXT:
+                ok = self.clipboard.write_text(payload.data.decode("utf-8"))
             if payload.kind == KIND_IMAGE:
                 ok = self.clipboard.write_png(payload.data)
             elif payload.kind == KIND_FILES:
@@ -1415,6 +1583,7 @@ class ClipboardSyncAgent:
                     ok = False
             if ok:
                 self._last_hash = digest
+                self._last_was_received = True
                 self._last_seq = self.clipboard.get_sequence_number()
                 LOG.info(
                     "Applied incoming %s from=%s size=%d bytes hash=%s",
@@ -1435,9 +1604,10 @@ class ClipboardSyncAgent:
             return
         digest = sha256_hex(payload.data)
         with self._state_lock:
-            if digest == self._last_hash:
-                return
+            if digest == self._last_hash and self._last_was_received:
+                return  # our own write of a received payload, not a new copy
             self._last_hash = digest
+            self._last_was_received = False
 
         if self.local_hub is not None:
             try:
@@ -1477,7 +1647,7 @@ class ClipboardSyncAgent:
         with self._state_lock:
             self._last_seq = self.clipboard.get_sequence_number()
         LOG.info(
-            "Watching local clipboard for images & files (device=%s, initial_seq=%d)",
+            "Watching local clipboard (device=%s, initial_seq=%d)",
             self.device_id,
             self._last_seq,
         )
@@ -1490,10 +1660,15 @@ class ClipboardSyncAgent:
                 if not unchanged:
                     with self._state_lock:
                         self._last_seq = seq
+                    pushed = False
                     if self.clipboard.has_syncable_content():
-                        payload = self.clipboard.read_payload(self.inbox_dir, self.max_bytes)
+                        payload = self.clipboard.read_payload(self.inbox_dir, self.max_bytes, self.send)
                         if payload is not None:
                             self._push_outgoing(payload)
+                            pushed = True
+                    if not pushed:
+                        with self._state_lock:
+                            self._last_hash = ""  # so the last synced copy can arrive again
             except Exception as exc:
                 LOG.warning("Local clipboard watcher error: %s", exc)
             self._stop.wait(self.poll_s)
@@ -1600,8 +1775,18 @@ def get_local_lan_ips() -> list[str]:
     return ips
 
 
+def parse_kinds(value: str) -> list[str]:
+    kinds = [k.strip() for k in value.split(",") if k.strip()]
+    unknown = set(kinds) - set(ALL_KINDS)
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown kind {', '.join(sorted(unknown))}; choose from {', '.join(ALL_KINDS)}"
+        )
+    return kinds
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="LAN clipboard image & file sync (Windows/macOS/Linux)")
+    parser = argparse.ArgumentParser(description="LAN clipboard sync (Windows/macOS/Linux)")
     parser.add_argument("--config", type=Path, default=default_config_path(), help="Config JSON path")
     parser.add_argument("--init-hub", action="store_true", help="Create hub config with a new secret token")
     parser.add_argument("--init-client", action="store_true", help="Create client config pointing to hub")
@@ -1609,6 +1794,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--token", type=str, help="Shared secret token")
     parser.add_argument("--fingerprint", type=str, help="Hub certificate fingerprint for --init-client")
     parser.add_argument("--no-tls", action="store_true", help="With --init-hub: serve unencrypted HTTP")
+    for option, verb in (("--send", "sends"), ("--receive", "accepts")):
+        parser.add_argument(
+            option, type=parse_kinds, default=list(ALL_KINDS), metavar="KINDS",
+            help=f"With --init-hub/--init-client: what this machine {verb}, "
+            "comma-separated (default: text,image,files)",
+        )
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Hub listen port")
     parser.add_argument("--device-id", type=str, default=socket.gethostname(), help="Friendly device ID")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
@@ -1629,6 +1820,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             "device_id": args.device_id,
             "poll_ms": DEFAULT_POLL_MS,
             "max_bytes": DEFAULT_MAX_BYTES,
+            "send": args.send,
+            "receive": args.receive,
         }
         scheme, pin_args = "http", ""
         if not args.no_tls:
@@ -1663,6 +1856,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             "device_id": args.device_id,
             "poll_ms": DEFAULT_POLL_MS,
             "max_bytes": DEFAULT_MAX_BYTES,
+            "send": args.send,
+            "receive": args.receive,
         }
         save_config(args.config, cfg)
         print(f"Client config written to: {args.config}")
@@ -1682,6 +1877,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     device_id = cfg.get("device_id") or socket.gethostname()
     poll_ms = int(cfg.get("poll_ms", DEFAULT_POLL_MS))
     max_bytes = int(cfg.get("max_bytes", DEFAULT_MAX_BYTES))
+    kinds = {
+        "send": tuple(cfg.get("send", ALL_KINDS)),
+        "receive": tuple(cfg.get("receive", ALL_KINDS)),
+    }
     inbox_dir = Path(cfg["inbox_dir"]) if cfg.get("inbox_dir") else default_inbox_dir()
 
     try:
@@ -1713,6 +1912,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             inbox_dir=inbox_dir,
             local_hub=hub_state,
             token=token,
+            **kinds,
         )
     elif mode == "client":
         hub_url = cfg["hub_url"]
@@ -1728,6 +1928,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             hub_url=hub_url,
             token=token,
             fingerprint=cfg.get("fingerprint", ""),
+            **kinds,
         )
     else:
         print(f"Unknown mode in {args.config}: {mode!r}", file=sys.stderr)
