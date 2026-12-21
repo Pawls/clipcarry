@@ -34,7 +34,7 @@ A kind that is not in the list stays on that machine; copied files are not even 
 A locked machine asks the hub for nothing. After it unlocks, wakes or starts ClipCarry, it receives only copies made from then on; anything copied while it was away is never delivered to it.
 
 - Closing a laptop lid counts only if it locks the screen or puts the machine to sleep.
-- On Linux the lock is read from `loginctl` (`LockedHint`). GNOME and KDE set it; some standalone lockers, such as `swaylock` and `i3lock`, do not.
+- On Linux the lock is read from `loginctl` (`LockedHint`). GNOME and KDE set it; some standalone lockers, such as `swaylock` and `i3lock`, do not. A copy made within 2 seconds of locking may still reach the clipboard if it was already on its way.
 - The hub still accepts copies over the network while locked, because it passes them between your other machines. It does not put them on its own clipboard. Make a machine that must receive nothing a client, not the hub.
 - Update `clipcarry.py` on the hub and on every client. With an older hub, a client still receives the latest copy onto its clipboard when it starts or unlocks, even one made while it was away.
 

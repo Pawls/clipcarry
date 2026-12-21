@@ -92,7 +92,17 @@ class ClipboardPayload:
 
     def age_s(self) -> float:
         """Seconds since the hub stored this copy, counting any time it slept."""
-        return max(time.time() - self.published, 0.0)
+        return max(clock_s() - self.published, 0.0)
+
+
+def clock_s() -> float:
+    """Seconds on a clock that keeps counting during sleep and ignores changes to the time."""
+    if IS_WINDOWS:
+        tick = ctypes.windll.kernel32.GetTickCount64
+        tick.restype = ctypes.c_uint64
+        return tick() / 1000.0
+    # Linux needs BOOTTIME to count sleep; macOS has no BOOTTIME and its raw clock counts it.
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", None) or time.CLOCK_MONOTONIC_RAW)
 
 
 def default_config_path() -> Path:
@@ -356,8 +366,11 @@ class ClipboardBackend:
     def get_sequence_number(self) -> int:
         raise NotImplementedError
 
-    def is_locked(self) -> bool:
-        """Whether the screen is locked. False where the desktop does not say."""
+    def is_locked(self, fresh: bool = False) -> bool:
+        """
+        Whether the screen is locked. False where the desktop does not say.
+        fresh asks now, for a backend that otherwise reuses a recent answer.
+        """
         return False
 
     def has_syncable_content(self) -> bool:
@@ -527,6 +540,7 @@ try {
             ptr, uint, ctypes.c_int, ctypes.POINTER(ptr), ctypes.POINTER(ctypes.c_uint32)
         ]
         self._wtsapi32.WTSFreeMemory.argtypes = [ptr]
+        self._locked = False
         self._cf_png = self._user32.RegisterClipboardFormatW("PNG")
         self._cf_exclude = self._user32.RegisterClipboardFormatW(self.EXCLUDE_FORMAT)
         self._cf_permissions = [
@@ -536,16 +550,18 @@ try {
     def get_sequence_number(self) -> int:
         return int(self._user32.GetClipboardSequenceNumber())
 
-    def is_locked(self) -> bool:
+    def is_locked(self, fresh: bool = False) -> bool:
         info, size = ctypes.c_void_p(), ctypes.c_uint32()
         if not self._wtsapi32.WTSQuerySessionInformationW(
             None, self.WTS_CURRENT_SESSION, self.WTS_SESSION_INFO_EX,
             ctypes.byref(info), ctypes.byref(size),
         ):
-            return False
+            return self._locked
         try:
             # WTSINFOEXW.Data.WTSInfoExLevel1.SessionFlags; the union is 8-byte aligned.
-            return ctypes.c_int32.from_address(info.value + 16).value == self.WTS_SESSIONSTATE_LOCK
+            flags = ctypes.c_int32.from_address(info.value + 16).value
+            self._locked = flags == self.WTS_SESSIONSTATE_LOCK
+            return self._locked
         finally:
             self._wtsapi32.WTSFreeMemory(info)
 
@@ -937,7 +953,7 @@ function run(argv) {
         key = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", utf8)
         return cg, cf, key
 
-    def is_locked(self) -> bool:
+    def is_locked(self, fresh: bool = False) -> bool:
         cg, cf, key = self._session
         session = cg.CGSessionCopyCurrentDictionary()
         if not session:
@@ -1080,6 +1096,54 @@ def parse_file_uris(text: str) -> list[Path]:
     return paths
 
 
+class LogindLock:
+    """The screen lock as loginctl reports it for this user's desktop session."""
+
+    def __init__(self) -> None:
+        self._loginctl = shutil.which("loginctl")
+        self._guard = threading.Lock()
+        self._session_id = ""
+        self._locked = False
+        self._checked = -LINUX_LOCK_CHECK_S
+        self._failures = 0
+
+    def is_locked(self, fresh: bool = False) -> bool:
+        with self._guard:
+            # A locked answer is never reused, so an unlock is seen on the next call.
+            stale = time.monotonic() - self._checked >= LINUX_LOCK_CHECK_S
+            if self._loginctl and (fresh or self._locked or stale):
+                self._query()
+                self._checked = time.monotonic()
+            return self._locked
+
+    def _ask(self, *args: str) -> str:
+        command = [self._loginctl, *args, "--value"]
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=5, check=True
+        ).stdout.strip()
+
+    def _find_session(self) -> str:
+        # The environment can name an ended or SSH session, so the user's display comes first.
+        try:
+            session = self._ask("show-user", str(os.getuid()), "--property=Display")
+        except subprocess.CalledProcessError:
+            session = ""
+        return session or os.environ.get("XDG_SESSION_ID", "")
+
+    def _query(self) -> None:
+        """Update the answer, keeping the last one when loginctl fails."""
+        try:
+            self._session_id = self._session_id or self._find_session()
+            hint = self._ask("show-session", self._session_id, "--property=LockedHint")
+            self._locked = hint == "yes"
+            self._failures = 0
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._session_id = ""  # the session may have ended; look it up again
+            self._failures += 1
+            if self._failures == 3:
+                LOG.warning("Cannot tell whether the screen is locked: %s", exc)
+
+
 class LinuxClipboard(ClipboardBackend):
     """
     Drives wl-clipboard where the Wayland compositor allows background access, and
@@ -1098,11 +1162,7 @@ class LinuxClipboard(ClipboardBackend):
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._changes = 0
-        self._locked = False
-        self._locked_guard = threading.Lock()  # loginctl must not stall change counting
-        self._loginctl = shutil.which("loginctl")
-        self._session_id = ""
-        self._lock_checked = -LINUX_LOCK_CHECK_S
+        self._lock_state = LogindLock()
         self._stop_event = threading.Event()
         self._watcher_proc: Optional[subprocess.Popen] = None
         self._wayland = self._can_watch_wayland()
@@ -1190,34 +1250,8 @@ class LinuxClipboard(ClipboardBackend):
         if self._watcher_proc is not None:
             self._watcher_proc.terminate()
 
-    def is_locked(self) -> bool:
-        with self._locked_guard:
-            if time.monotonic() - self._lock_checked >= LINUX_LOCK_CHECK_S:
-                self._locked = self._logind_locked()
-                self._lock_checked = time.monotonic()
-            return self._locked
-
-    def _logind_locked(self) -> bool:
-        if self._loginctl is None:
-            return False
-
-        def ask(*args: str) -> str:
-            command = [self._loginctl, *args, "--value"]
-            return subprocess.run(
-                command, capture_output=True, text=True, timeout=5, check=True
-            ).stdout.strip()
-
-        try:
-            # An autostarted service has no XDG_SESSION_ID, so fall back to the user's display.
-            self._session_id = (
-                self._session_id
-                or os.environ.get("XDG_SESSION_ID")
-                or ask("show-user", str(os.getuid()), "--property=Display")
-            )
-            return ask("show-session", self._session_id, "--property=LockedHint") == "yes"
-        except (OSError, subprocess.SubprocessError):
-            self._session_id = ""  # the session may have ended; look it up again
-            return False
+    def is_locked(self, fresh: bool = False) -> bool:
+        return self._lock_state.is_locked(fresh)
 
     def get_sequence_number(self) -> int:
         with self._lock:
@@ -1339,7 +1373,7 @@ class HubState:
         with self._cond:
             self._seq += 1
             self._hash = digest
-            self._payload = replace(payload, published=time.time())
+            self._payload = replace(payload, published=clock_s())
             self._sender = sender
             self._cond.notify_all()
             LOG.info(
@@ -1656,25 +1690,35 @@ class ClipboardSyncAgent:
         self._last_hash = ""
         self._last_was_received = False
         self._remote_seq = 0
-        self._fresh_since = time.time()  # older copies were made while we were away
-        self._wake_by = float("inf")  # the watcher running later than this means we slept
+        self._fresh_since = clock_s()  # older copies were made while we were away
+        self._seen = self._fresh_since  # the last time we know we were running
 
-    def _check_lock(self) -> bool:
+    def _check_lock(self, fresh: bool = False) -> bool:
         """Return whether we are locked, noting any time spent locked or asleep."""
-        locked = self.clipboard.is_locked()
-        now = time.time()
-        if locked or now > self._wake_by:
+        locked = self.clipboard.is_locked(fresh)
+        now = clock_s()
+        if locked or now - self._seen > SLEEP_GAP_S:
             self._fresh_since = now
+        self._seen = now
         return locked
+
+    def _presence_loop(self) -> None:
+        # A thread of its own, so that slow clipboard or network work never looks like sleep.
+        while not self._stop.is_set():
+            try:
+                self._check_lock()
+            except Exception as exc:
+                LOG.warning("Lock check failed: %s", exc)
+            self._stop.wait(self.poll_s)
 
     def _may_take(self, age_s: float) -> bool:
         """Whether a copy this old was made since we started, unlocked or woke."""
-        return not self._check_lock() and age_s <= time.time() - self._fresh_since
+        return not self._check_lock(fresh=True) and age_s <= clock_s() - self._fresh_since
 
     def _apply_incoming(
         self, payload: ClipboardPayload, seq: int, digest: str, sender: str
     ) -> None:
-        if self._check_lock():
+        if self._check_lock(fresh=True):
             return
         if payload.kind not in self.receive:
             LOG.info("Ignoring incoming %s: this machine does not receive it", payload.kind)
@@ -1773,8 +1817,6 @@ class ClipboardSyncAgent:
 
         while not self._stop.is_set():
             try:
-                self._check_lock()
-                self._wake_by = float("inf")  # awake; a slow upload below is not sleep
                 seq = self.clipboard.get_sequence_number()
                 with self._state_lock:
                     unchanged = seq == self._last_seq
@@ -1792,7 +1834,6 @@ class ClipboardSyncAgent:
                             self._last_hash = ""  # so the last synced copy can arrive again
             except Exception as exc:
                 LOG.warning("Local clipboard watcher error: %s", exc)
-            self._wake_by = time.time() + self.poll_s + SLEEP_GAP_S
             self._stop.wait(self.poll_s)
 
     def _wait_for_hub(self, peek: bool = False) -> http.client.HTTPResponse:
@@ -1845,10 +1886,14 @@ class ClipboardSyncAgent:
                     self._stop.wait(self.poll_s)
                     continue
                 # Ask what is new first, so a copy we must not take is never downloaded.
+                asked = clock_s()
                 with self._wait_for_hub(peek=True) as resp:
                     backoff_s = 1.0
                     age = resp.headers.get("X-Clip-Age")
-                    if age is not None and self._may_take(float(age)):
+                    take = age is not None and self._may_take(float(age))
+                    if age is not None and self._fresh_since > asked:
+                        continue  # we were away meanwhile, so the age is out of date; ask again
+                    if take:
                         with self._wait_for_hub() as body:
                             self._receive(body)
                     else:  # nothing new, too old to take, or a hub too old to peek
@@ -1868,9 +1913,11 @@ class ClipboardSyncAgent:
     def start(self) -> list[threading.Thread]:
         t_local = threading.Thread(target=self._local_watch_loop, name="local-watch", daemon=True)
         t_remote = threading.Thread(target=self._remote_listen_loop, name="remote-listen", daemon=True)
-        t_local.start()
-        t_remote.start()
-        return [t_local, t_remote]
+        t_presence = threading.Thread(target=self._presence_loop, name="presence", daemon=True)
+        threads = [t_presence, t_local, t_remote]
+        for thread in threads:
+            thread.start()
+        return threads
 
     def stop(self) -> None:
         self._stop.set()
