@@ -45,7 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional, Union
@@ -74,6 +74,8 @@ LONG_POLL_TIMEOUT_S = 25
 SOCKET_TIMEOUT_S = 120  # stalled connections must not hold a hub thread forever
 CERT_VALID_DAYS = 3650
 MAX_DISCARDED_BODY_BYTES = 1024 * 1024
+SLEEP_GAP_S = 10  # a watcher tick this much late means the machine was suspended
+LINUX_LOCK_CHECK_S = 2.0
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MACOS = platform.system() == "Darwin"
@@ -86,6 +88,21 @@ LOG = logging.getLogger("clipcarry")
 class ClipboardPayload:
     kind: str  # one of ALL_KINDS
     data: bytes
+    published: float = field(default=0.0, compare=False)  # set by the hub that stores it
+
+    def age_s(self) -> float:
+        """Seconds since the hub stored this copy, counting any time it slept."""
+        return max(clock_s() - self.published, 0.0)
+
+
+def clock_s() -> float:
+    """Seconds on a clock that keeps counting during sleep and ignores changes to the time."""
+    if IS_WINDOWS:
+        tick = ctypes.windll.kernel32.GetTickCount64
+        tick.restype = ctypes.c_uint64
+        return tick() / 1000.0
+    # Linux needs BOOTTIME to count sleep; macOS has no BOOTTIME and its raw clock counts it.
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", None) or time.CLOCK_MONOTONIC_RAW)
 
 
 def default_config_path() -> Path:
@@ -349,6 +366,13 @@ class ClipboardBackend:
     def get_sequence_number(self) -> int:
         raise NotImplementedError
 
+    def is_locked(self, fresh: bool = False) -> bool:
+        """
+        Whether the screen is locked. False where the desktop does not say.
+        fresh asks now, for a backend that otherwise reuses a recent answer.
+        """
+        return False
+
     def has_syncable_content(self) -> bool:
         raise NotImplementedError
 
@@ -392,6 +416,9 @@ class WindowsClipboard(ClipboardBackend):
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 2
     HWND_MESSAGE = -3
+    WTS_CURRENT_SESSION = 0xFFFFFFFF
+    WTS_SESSION_INFO_EX = 25
+    WTS_SESSIONSTATE_LOCK = 0
     # Set by password managers and private browsing windows. The first excludes a copy
     # by being present, the others by holding zero.
     EXCLUDE_FORMAT = "ExcludeClipboardContentFromMonitorProcessing"
@@ -508,6 +535,12 @@ try {
         ]
         for function, argtypes, restype in signatures:
             function.argtypes, function.restype = argtypes, restype
+        self._wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        self._wtsapi32.WTSQuerySessionInformationW.argtypes = [
+            ptr, uint, ctypes.c_int, ctypes.POINTER(ptr), ctypes.POINTER(ctypes.c_uint32)
+        ]
+        self._wtsapi32.WTSFreeMemory.argtypes = [ptr]
+        self._locked = False
         self._cf_png = self._user32.RegisterClipboardFormatW("PNG")
         self._cf_exclude = self._user32.RegisterClipboardFormatW(self.EXCLUDE_FORMAT)
         self._cf_permissions = [
@@ -516,6 +549,21 @@ try {
 
     def get_sequence_number(self) -> int:
         return int(self._user32.GetClipboardSequenceNumber())
+
+    def is_locked(self, fresh: bool = False) -> bool:
+        info, size = ctypes.c_void_p(), ctypes.c_uint32()
+        if not self._wtsapi32.WTSQuerySessionInformationW(
+            None, self.WTS_CURRENT_SESSION, self.WTS_SESSION_INFO_EX,
+            ctypes.byref(info), ctypes.byref(size),
+        ):
+            return self._locked
+        try:
+            # WTSINFOEXW.Data.WTSInfoExLevel1.SessionFlags; the union is 8-byte aligned.
+            flags = ctypes.c_int32.from_address(info.value + 16).value
+            self._locked = flags == self.WTS_SESSIONSTATE_LOCK
+            return self._locked
+        finally:
+            self._wtsapi32.WTSFreeMemory(info)
 
     def has_files(self) -> bool:
         return bool(self._user32.IsClipboardFormatAvailable(self.CF_HDROP))
@@ -878,6 +926,7 @@ function run(argv) {
 """
 
     def __init__(self) -> None:
+        self._session = self._load_session_api()
         self._lock = threading.Lock()
         self._seq = -1
         self._stop_event = threading.Event()
@@ -886,6 +935,34 @@ function run(argv) {
             target=self._watch_loop, name="macos-pb-watch", daemon=True
         )
         self._watcher_thread.start()
+
+    @staticmethod
+    def _load_session_api():
+        cg = ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+        cf = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+        ptr = ctypes.c_void_p
+        cg.CGSessionCopyCurrentDictionary.restype = ptr
+        cf.CFStringCreateWithCString.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ptr
+        cf.CFDictionaryGetValue.argtypes = [ptr, ptr]
+        cf.CFDictionaryGetValue.restype = ptr
+        cf.CFBooleanGetValue.argtypes = [ptr]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ptr]
+        utf8 = 0x08000100
+        key = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", utf8)
+        return cg, cf, key
+
+    def is_locked(self, fresh: bool = False) -> bool:
+        cg, cf, key = self._session
+        session = cg.CGSessionCopyCurrentDictionary()
+        if not session:
+            return False  # not running in a desktop session
+        try:
+            value = cf.CFDictionaryGetValue(session, key)  # present only while locked
+            return bool(value) and cf.CFBooleanGetValue(value)
+        finally:
+            cf.CFRelease(session)
 
     def _watch_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -1019,6 +1096,54 @@ def parse_file_uris(text: str) -> list[Path]:
     return paths
 
 
+class LogindLock:
+    """The screen lock as loginctl reports it for this user's desktop session."""
+
+    def __init__(self) -> None:
+        self._loginctl = shutil.which("loginctl")
+        self._guard = threading.Lock()
+        self._session_id = ""
+        self._locked = False
+        self._checked = -LINUX_LOCK_CHECK_S
+        self._failures = 0
+
+    def is_locked(self, fresh: bool = False) -> bool:
+        with self._guard:
+            # A locked answer is never reused, so an unlock is seen on the next call.
+            stale = time.monotonic() - self._checked >= LINUX_LOCK_CHECK_S
+            if self._loginctl and (fresh or self._locked or stale):
+                self._query()
+                self._checked = time.monotonic()
+            return self._locked
+
+    def _ask(self, *args: str) -> str:
+        command = [self._loginctl, *args, "--value"]
+        return subprocess.run(
+            command, capture_output=True, text=True, timeout=5, check=True
+        ).stdout.strip()
+
+    def _find_session(self) -> str:
+        # The environment can name an ended or SSH session, so the user's display comes first.
+        try:
+            session = self._ask("show-user", str(os.getuid()), "--property=Display")
+        except subprocess.CalledProcessError:
+            session = ""
+        return session or os.environ.get("XDG_SESSION_ID", "")
+
+    def _query(self) -> None:
+        """Update the answer, keeping the last one when loginctl fails."""
+        try:
+            self._session_id = self._session_id or self._find_session()
+            hint = self._ask("show-session", self._session_id, "--property=LockedHint")
+            self._locked = hint == "yes"
+            self._failures = 0
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._session_id = ""  # the session may have ended; look it up again
+            self._failures += 1
+            if self._failures == 3:
+                LOG.warning("Cannot tell whether the screen is locked: %s", exc)
+
+
 class LinuxClipboard(ClipboardBackend):
     """
     Drives wl-clipboard where the Wayland compositor allows background access, and
@@ -1037,6 +1162,7 @@ class LinuxClipboard(ClipboardBackend):
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._changes = 0
+        self._lock_state = LogindLock()
         self._stop_event = threading.Event()
         self._watcher_proc: Optional[subprocess.Popen] = None
         self._wayland = self._can_watch_wayland()
@@ -1123,6 +1249,9 @@ class LinuxClipboard(ClipboardBackend):
         self._stop_event.set()
         if self._watcher_proc is not None:
             self._watcher_proc.terminate()
+
+    def is_locked(self, fresh: bool = False) -> bool:
+        return self._lock_state.is_locked(fresh)
 
     def get_sequence_number(self) -> int:
         with self._lock:
@@ -1244,7 +1373,7 @@ class HubState:
         with self._cond:
             self._seq += 1
             self._hash = digest
-            self._payload = payload
+            self._payload = replace(payload, published=clock_s())
             self._sender = sender
             self._cond.notify_all()
             LOG.info(
@@ -1349,9 +1478,12 @@ def make_hub_handler(state: HubState):
                 seq, payload, digest, sender = state.wait_for_update(
                     since, requester, timeout_s=timeout_s
                 )
-                if payload is None:
+                peek = payload is not None and "peek" in qs
+                if payload is None or peek:
                     self.send_response(204)
                     self.send_header("X-Clip-Seq", str(seq))
+                    if peek:
+                        self.send_header("X-Clip-Age", str(payload.age_s()))
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -1558,10 +1690,36 @@ class ClipboardSyncAgent:
         self._last_hash = ""
         self._last_was_received = False
         self._remote_seq = 0
+        self._fresh_since = clock_s()  # older copies were made while we were away
+        self._seen = self._fresh_since  # the last time we know we were running
+
+    def _check_lock(self, fresh: bool = False) -> bool:
+        """Return whether we are locked, noting any time spent locked or asleep."""
+        locked = self.clipboard.is_locked(fresh)
+        now = clock_s()
+        if locked or now - self._seen > SLEEP_GAP_S:
+            self._fresh_since = now
+        self._seen = now
+        return locked
+
+    def _presence_loop(self) -> None:
+        # A thread of its own, so that slow clipboard or network work never looks like sleep.
+        while not self._stop.is_set():
+            try:
+                self._check_lock()
+            except Exception as exc:
+                LOG.warning("Lock check failed: %s", exc)
+            self._stop.wait(self.poll_s)
+
+    def _may_take(self, age_s: float) -> bool:
+        """Whether a copy this old was made since we started, unlocked or woke."""
+        return not self._check_lock(fresh=True) and age_s <= clock_s() - self._fresh_since
 
     def _apply_incoming(
         self, payload: ClipboardPayload, seq: int, digest: str, sender: str
     ) -> None:
+        if self._check_lock(fresh=True):
+            return
         if payload.kind not in self.receive:
             LOG.info("Ignoring incoming %s: this machine does not receive it", payload.kind)
             return
@@ -1678,6 +1836,37 @@ class ClipboardSyncAgent:
                 LOG.warning("Local clipboard watcher error: %s", exc)
             self._stop.wait(self.poll_s)
 
+    def _wait_for_hub(self, peek: bool = False) -> http.client.HTTPResponse:
+        query = f"since={self._remote_seq}&timeout={LONG_POLL_TIMEOUT_S}" + ("&peek=1" if peek else "")
+        req = urllib.request.Request(
+            f"{self.hub_url}/wait?{query}",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "X-Device-Id": self.device_id,
+            },
+        )
+        return self._opener.open(req, timeout=LONG_POLL_TIMEOUT_S + 10)
+
+    def _receive(self, resp: http.client.HTTPResponse) -> None:
+        seq_hdr = resp.headers.get("X-Clip-Seq")
+        if seq_hdr and seq_hdr.isdigit():
+            self._remote_seq = int(seq_hdr)
+        if resp.status != 200:
+            return
+        data = resp.read(self.max_bytes + 1)
+        if len(data) > self.max_bytes:
+            LOG.warning("Skipping incoming payload larger than max_bytes")
+            return
+        ct = resp.headers.get("Content-Type", "image/png").split(";")[0].strip().lower()
+        kind = resp.headers.get("X-Clip-Kind") or KIND_BY_CONTENT_TYPE.get(ct, KIND_IMAGE)
+        digest = sha256_hex(data)
+        sender = resp.headers.get("X-Clip-Sender") or "hub"
+        if is_valid_payload(kind, data):
+            self._apply_incoming(
+                ClipboardPayload(kind=kind, data=data), self._remote_seq, digest, sender
+            )
+
     def _remote_listen_loop(self) -> None:
         if self.local_hub is not None:
             while not self._stop.is_set():
@@ -1685,44 +1874,30 @@ class ClipboardSyncAgent:
                     self._remote_seq, self.device_id, timeout_s=5.0
                 )
                 self._remote_seq = seq
-                if payload is not None:
+                if payload is not None and self._may_take(payload.age_s()):
                     self._apply_incoming(payload, seq, digest, sender)
             return
 
         assert self.hub_url is not None
         backoff_s = 1.0
         while not self._stop.is_set():
-            url = f"{self.hub_url}/wait?since={self._remote_seq}&timeout={LONG_POLL_TIMEOUT_S}"
-            req = urllib.request.Request(
-                url,
-                method="GET",
-                headers={
-                    "Authorization": f"Bearer {self.token}",
-                    "X-Device-Id": self.device_id,
-                },
-            )
             try:
-                with self._opener.open(req, timeout=LONG_POLL_TIMEOUT_S + 10) as resp:
+                if self._check_lock():
+                    self._stop.wait(self.poll_s)
+                    continue
+                # Ask what is new first, so a copy we must not take is never downloaded.
+                asked = clock_s()
+                with self._wait_for_hub(peek=True) as resp:
                     backoff_s = 1.0
-                    seq_hdr = resp.headers.get("X-Clip-Seq")
-                    if seq_hdr and seq_hdr.isdigit():
-                        self._remote_seq = int(seq_hdr)
-                    if resp.status == 200:
-                        data = resp.read(self.max_bytes + 1)
-                        if len(data) > self.max_bytes:
-                            LOG.warning("Skipping incoming payload larger than max_bytes")
-                            continue
-                        ct = resp.headers.get("Content-Type", "image/png").split(";")[0].strip().lower()
-                        kind = resp.headers.get("X-Clip-Kind") or KIND_BY_CONTENT_TYPE.get(ct, KIND_IMAGE)
-                        digest = sha256_hex(data)
-                        sender = resp.headers.get("X-Clip-Sender") or "hub"
-                        if is_valid_payload(kind, data):
-                            self._apply_incoming(
-                                ClipboardPayload(kind=kind, data=data),
-                                self._remote_seq,
-                                digest,
-                                sender,
-                            )
+                    age = resp.headers.get("X-Clip-Age")
+                    take = age is not None and self._may_take(float(age))
+                    if age is not None and self._fresh_since > asked:
+                        continue  # we were away meanwhile, so the age is out of date; ask again
+                    if take:
+                        with self._wait_for_hub() as body:
+                            self._receive(body)
+                    else:  # nothing new, too old to take, or a hub too old to peek
+                        self._receive(resp)
             except urllib.error.HTTPError as exc:
                 LOG.warning("Hub returned HTTP %d; retrying in %.1fs", exc.code, backoff_s)
                 self._stop.wait(backoff_s)
@@ -1738,9 +1913,11 @@ class ClipboardSyncAgent:
     def start(self) -> list[threading.Thread]:
         t_local = threading.Thread(target=self._local_watch_loop, name="local-watch", daemon=True)
         t_remote = threading.Thread(target=self._remote_listen_loop, name="remote-listen", daemon=True)
-        t_local.start()
-        t_remote.start()
-        return [t_local, t_remote]
+        t_presence = threading.Thread(target=self._presence_loop, name="presence", daemon=True)
+        threads = [t_presence, t_local, t_remote]
+        for thread in threads:
+            thread.start()
+        return threads
 
     def stop(self) -> None:
         self._stop.set()
